@@ -1,0 +1,43 @@
+# SFS — Static & Stochastic Field Solver Library
+
+`sfs` 是一个面向集成电路互连寄生电容提取的现代 C++20 静电场求解核心库，统一涵盖**有限差分法（FDM）**与**悬浮随机行走法（FRW）**两大架构。
+
+## 目录结构
+
+```text
+include/sfs/
+├── sfs.hpp                 # 统一聚合头文件
+├── core/                   # 公共几何场景建模 (Scene2D/Scene3D)、求解结果 (SolveResult) 与抽象接口
+├── fdm/                    # 2D / 3D 非均匀张量积网格有限差分求解器 (sfs::fdm)
+└── frw/                    # 2D / 3D 悬浮随机行走求解器接口预留 (sfs::frw)
+
+src/sfs/
+├── core/                   # 场景合法性校验等基础实现
+├── fdm/                    # 张量积网格切分、控制体积分格式组装及稀疏线性求解器 (Eigen / HYPRE)
+└── frw/                    # 高斯面采样、空间邻近索引、表面格林函数表与随机数引擎实现
+```
+
+## 构建方式
+
+依赖项：CMake ($\ge 3.18$)、支持 C++20 的编译器、`Eigen3`、`OpenMP`（可选：`MPI` + `HYPRE` 多重网格加速）。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+## 快速调用示例
+
+```cpp
+#include <sfs/sfs.hpp>
+
+sfs::Scene2D scene;
+scene.dielectric_layers = {{0.0, 0.5, 3.9}, {0.5, 2.0, 2.8}};
+scene.conductors = {
+    sfs::Conductor2D(-0.05, 0.5, 0.05, 0.7, "master"),
+    sfs::Conductor2D(0.15, 0.5, 0.25, 0.7, "neighbor"),
+};
+
+sfs::fdm::FDM2DSolver solver;
+sfs::SolveResult res = solver.solve(scene, /*master_id=*/0);
+```

@@ -1,0 +1,25 @@
+# Build artifacts
+/build/
+/build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+/generated/
+*.o
+*.a
+*.so
+*.capTab
+
+# Local-only tests, apps, references, and prebuilt third-party binaries
+/tests/
+/apps/
+/reference/
+/third_party/
+
+# Editor / LSP / local agent caches
+/.clangd
+/.cache/
+/compile_commands.json
+/.agents/
+/.codex/
