@@ -9,7 +9,7 @@ include/sfs/
 ├── sfs.hpp                 # 统一聚合头文件
 ├── core/                   # 公共几何场景建模 (Scene2D/Scene3D)、求解结果 (SolveResult) 与抽象接口
 ├── fdm/                    # 2D / 3D 非均匀张量积网格有限差分求解器 (sfs::fdm)
-└── frw/                    # 2D / 3D 悬浮随机行走求解器接口预留 (sfs::frw)
+└── frw/                    # 2D / 3D 悬浮随机行走蒙特卡洛求解器 (sfs::frw)
 
 src/sfs/
 ├── core/                   # 场景合法性校验等基础实现

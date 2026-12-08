@@ -7,3 +7,6 @@
 #include "sfs/fdm/FDM2DSolver.hpp"
 #include "sfs/fdm/FDM3DSolver.hpp"
 #include "sfs/fdm/FDMConfig.hpp"
+#include "sfs/frw/FRW2DSolver.hpp"
+#include "sfs/frw/FRW3DSolver.hpp"
+#include "sfs/frw/FRWConfig.hpp"
