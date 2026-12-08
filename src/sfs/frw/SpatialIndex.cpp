@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 
 namespace sfs::frw {
 
@@ -55,6 +56,35 @@ SpatialIndex3D::SpatialIndex3D(const Scene3D& scene,
     const double max_span = std::max({max_x - min_x, max_y - min_y, max_z - min_z, 1.0});
     _kill_radius = kill_radius_factor * max_span;
   }
+
+  // 提取按高度升序排列的相邻异质介质跳变分界面及去重介质对
+  if (scene.dielectric_layers.size() > 1) {
+    std::vector<DielectricLayer> sorted_layers = scene.dielectric_layers;
+    std::sort(sorted_layers.begin(), sorted_layers.end(),
+              [](const DielectricLayer& a, const DielectricLayer& b) { return a.z0 < b.z0; });
+
+    auto register_pair = [&](double er_lo, double er_hi) -> int {
+      const double rho = er_hi / er_lo;
+      for (std::size_t i = 0; i < _diel_pairs.size(); ++i) {
+        const double existing_rho = _diel_pairs[i].er_above / _diel_pairs[i].er_below;
+        if (std::abs(existing_rho - rho) <= 1e-6 * std::max(1.0, rho)) {
+          return static_cast<int>(i);
+        }
+      }
+      _diel_pairs.push_back({er_lo, er_hi});
+      return static_cast<int>(_diel_pairs.size() - 1);
+    };
+
+    for (std::size_t i = 0; i + 1 < sorted_layers.size(); ++i) {
+      const DielectricLayer& lo = sorted_layers[i];
+      const DielectricLayer& hi = sorted_layers[i + 1];
+      if (std::abs(hi.z0 - lo.z1) <= 1e-7 && std::abs(hi.er - lo.er) > 1e-9) {
+        const double z_int = 0.5 * (lo.z1 + hi.z0);
+        const int pid = register_pair(lo.er, hi.er);
+        _interfaces.push_back({z_int, lo.er, hi.er, pid});
+      }
+    }
+  }
 }
 
 CubeQueryResult SpatialIndex3D::query_max_empty_cube(Point3D p, int exclude_cond) const {
@@ -96,6 +126,111 @@ CubeQueryResult SpatialIndex3D::query_max_empty_cube(Point3D p, int exclude_cond
   res.nearest_cond_id = nearest_cid;
   res.hit_ground = hit_gnd;
   return res;
+}
+
+TransitionCubeQuery SpatialIndex3D::query_transition_cube(Point3D p,
+                                                          int diel_z_slots,
+                                                          int exclude_cond) const {
+  TransitionCubeQuery out;
+  out.base = query_max_empty_cube(p, exclude_cond);
+  if (out.base.escaped || out.base.half_side <= 0.0 || _interfaces.empty()) {
+    return out;
+  }
+
+  const int nz = std::max(4, diel_z_slots);
+  const double inv_nz = 1.0 / static_cast<double>(nz);
+
+  // 定位离 p.z 最近的第 1 道界面 idx1 (距离 d1) 与第 2 道界面距离 d2
+  int idx1 = 0;
+  double d1 = std::abs(p.z - _interfaces[0].z);
+  double d2 = std::numeric_limits<double>::infinity();
+
+  for (std::size_t i = 1; i < _interfaces.size(); ++i) {
+    const double d = std::abs(p.z - _interfaces[i].z);
+    if (d < d1) {
+      d2 = d1;
+      d1 = d;
+      idx1 = static_cast<int>(i);
+    } else if (d < d2) {
+      d2 = d;
+    }
+  }
+
+  const double r_orig = out.base.half_side;
+  double r = r_orig;
+  if (d2 < r) {
+    // 被第 2 道介质界面限幅挡住，确保过渡立方体内至多包含 1 道界面
+    r = d2;
+    out.base.half_side = r;
+    out.base.nearest_cond_id = -1;
+    out.base.hit_ground = false;
+  }
+
+  if (d1 >= r) {
+    // 盒内完全不含介质跳变界面 -> 直接使用解析均匀表
+    return out;
+  }
+
+  const DielectricInterface& iface = _interfaces[static_cast<std::size_t>(idx1)];
+  const double z1 = iface.z;
+  const double eta = 0.5 + (z1 - p.z) / (2.0 * r);
+
+  // 1. 界面仅擦过盒子最外侧 < 1/N_z 边缘：微缩至刚巧贴住界面而不跨界（最多仅缩 1/8），走均匀快速路径
+  if (eta < inv_nz || eta > 1.0 - inv_nz) {
+    out.base.half_side = d1;
+    out.base.nearest_cond_id = -1;
+    out.base.hit_ground = false;
+    out.is_layered = false;
+    return out;
+  }
+
+  // 2. 界面位于中心极窄带 |eta - 0.5| < 1/N_z：保持满尺寸大盒子不缩格，做中心两档线性混合防芝诺卡死
+  const int mid = nz / 2;
+  if (std::abs(eta - 0.5) < inv_nz) {
+    out.is_layered = true;
+    out.pair_id = iface.pair_id;
+    const double pos = eta * static_cast<double>(nz);
+    if (std::abs(pos - static_cast<double>(mid)) <= 1e-12) {
+      out.slot_lo = mid;
+      out.slot_hi = mid;
+      out.blend_alpha = 0.0;
+    } else if (pos < static_cast<double>(mid)) {
+      out.slot_lo = mid - 1;
+      out.slot_hi = mid;
+      out.blend_alpha = pos - static_cast<double>(mid - 1);
+    } else {
+      out.slot_lo = mid;
+      out.slot_hi = mid + 1;
+      out.blend_alpha = pos - static_cast<double>(mid);
+    }
+    return out;
+  }
+
+  // 3. 常规缩格对齐 (Cube Shrinking)：微缩边长使界面精确卡入 k / N_z 预计算槽位（零插值误差！）
+  int k = mid;
+  double r_shrunk = r;
+  if (z1 < p.z) {
+    k = static_cast<int>(std::floor(eta * static_cast<double>(nz) + 1e-12));
+    k = std::clamp(k, 1, mid - 1);
+    r_shrunk = (p.z - z1) / (1.0 - 2.0 * static_cast<double>(k) * inv_nz);
+  } else {
+    k = static_cast<int>(std::ceil(eta * static_cast<double>(nz) - 1e-12));
+    k = std::clamp(k, mid + 1, nz - 1);
+    r_shrunk = (z1 - p.z) / (2.0 * static_cast<double>(k) * inv_nz - 1.0);
+  }
+
+  r_shrunk = std::min(r, r_shrunk);
+  out.base.half_side = r_shrunk;
+  if (r_shrunk < r_orig - 1e-12) {
+    out.base.nearest_cond_id = -1;
+    out.base.hit_ground = false;
+  }
+  out.is_layered = true;
+  out.pair_id = iface.pair_id;
+  out.slot_lo = k;
+  out.slot_hi = k;
+  out.blend_alpha = 0.0;
+  return out;
 }
 
 }  // namespace sfs::frw

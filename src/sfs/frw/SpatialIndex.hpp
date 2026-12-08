@@ -29,6 +29,32 @@ struct CubeQueryResult {
   bool escaped = false;        // 是否已跳出开放空间无穷远截断球/盒
 };
 
+// 相邻异质介质对 (z < z_int 为 er_below，z > z_int 为 er_above)
+struct DielectricPair {
+  double er_below = 1.0;
+  double er_above = 1.0;
+};
+
+// 真实发生介电常数跳变的水平分界面信息
+struct DielectricInterface {
+  double z = 0.0;
+  double er_below = 1.0;
+  double er_above = 1.0;
+  int pair_id = -1;  // 对应 SpatialIndex3D::dielectric_pairs() 中的下标
+};
+
+/**
+ * 多层异质介质过渡立方体查询结果（指南 3.3 节：最多跨 1 道界面 + 缩格对齐）
+ */
+struct TransitionCubeQuery {
+  CubeQueryResult base{};      // 缩格调整后的半边长 half_side 及导体/接地/逃逸状态
+  bool is_layered = false;     // false: 盒内介质均匀，查 UnitCubeGreenTable; true: 跨 1 道界面，查双层表
+  int pair_id = -1;            // 异质介质对编号 (is_layered == true 时有效)
+  int slot_lo = 0;             // 缩格卡槽编号 (1 .. z_slots-1)；若落入中心微带则与 slot_hi 构成插值对
+  int slot_hi = 0;             // 上邻卡槽编号 (常规缩格时 slot_hi == slot_lo, blend_alpha == 0.0)
+  double blend_alpha = 0.0;    // 中心极窄带 |eta - 0.5| < 1/z_slots 内的防卡死随机混合权重 [0, 1)
+};
+
 /**
  * 计算点 p 到轴对齐长方体 box 的有符号切比雪夫 (L_infinity) 距离
  * 对应《FRW悬浮随机行走电容求解原理与实现指南.md》4.3 节 (1)：
@@ -49,6 +75,15 @@ class SpatialIndex3D {
   // 查询以点 p 为中心的最大无导体过渡立方体（exclude_cond >= 0 时可跳过指定导体）
   CubeQueryResult query_max_empty_cube(Point3D p, int exclude_cond = -1) const;
 
+  // 查询最多跨越 1 道介质分界面、并完成缩格对齐 (Cube Shrinking) 的过渡立方体 (实验 Milestone 7.1)
+  TransitionCubeQuery query_transition_cube(Point3D p,
+                                            int diel_z_slots = 16,
+                                            int exclude_cond = -1) const;
+
+  bool has_dielectric_interfaces() const { return !_interfaces.empty(); }
+  const std::vector<DielectricInterface>& dielectric_interfaces() const { return _interfaces; }
+  const std::vector<DielectricPair>& dielectric_pairs() const { return _diel_pairs; }
+
   double ground_z() const { return _ground_z; }
   double kill_radius() const { return _kill_radius; }
 
@@ -59,6 +94,8 @@ class SpatialIndex3D {
   };
 
   std::vector<FlatBox> _boxes;
+  std::vector<DielectricInterface> _interfaces;  // 按高度 z 升序排列的异质介质跳变分界面
+  std::vector<DielectricPair> _diel_pairs;       // 去重后的相邻介质对 (er_below, er_above)
   bool _ground_bottom = true;
   double _ground_z = 0.0;
   Point3D _scene_center{};

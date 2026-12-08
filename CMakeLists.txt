@@ -36,6 +36,7 @@ add_library(sfs STATIC
   src/sfs/fdm/FDM3DSolver.cpp
   src/sfs/frw/SpatialIndex.cpp
   src/sfs/frw/GreenTable.cpp
+  src/sfs/frw/LayeredGreenTable.cpp
   src/sfs/frw/GaussianSurface.cpp
   src/sfs/frw/FRW2DSolver.cpp
   src/sfs/frw/FRW3DSolver.cpp

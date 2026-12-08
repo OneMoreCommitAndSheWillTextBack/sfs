@@ -17,8 +17,10 @@ struct FRWConfig {
   std::size_t batch_size = 4096;      // 每批 OpenMP 并行归约与收敛检查的样本粒度
   std::uint64_t seed = 20261207ULL;   // 确定性随机数基础种子（与线程数无关，100% 可复现）
 
-  // --- 方差缩减开关（指南 4.2 节，方便做 Ablation 消融对比实验） ---
+  // --- 方差缩减与多层异质介质开关（指南 3.3 & 4.2 节） ---
   bool use_antithetic = true;         // true: 开启 2026 广义对偶采样 (S1+ 与 S1- 成对反向抵消方差)
+  bool enable_layered_diel = true;    // true: 启用跨介质分界面双层预特征化格林表 + 缩格对齐
+  int diel_z_slots = 16;              // 双层单位立方体界面高度分档数 N_z (需为偶数且整除 unit_cube_panels)
 
   // --- 几何、边界与游走终止护栏（指南 3.4 & 4.1 & 4.3 节） ---
   bool ground_bottom = true;          // true: 底面 z = Z_min 视为 0V 接地吸收平面
