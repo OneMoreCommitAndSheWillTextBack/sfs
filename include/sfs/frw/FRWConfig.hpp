@@ -22,8 +22,9 @@ struct FRWConfig {
   bool enable_layered_diel = true;    // true: 启用跨介质分界面双层预特征化格林表 + 缩格对齐
   int diel_z_slots = 16;              // 双层单位立方体界面高度分档数 N_z (需为偶数且整除 unit_cube_panels)
 
-  // --- 几何、边界与游走终止护栏（指南 3.4 & 4.1 & 4.3 节） ---
+  // --- 几何、边界与细粒度输出开关（指南 3.4 & 4.1 & 4.3 节） ---
   bool ground_bottom = true;          // true: 底面 z = Z_min 视为 0V 接地吸收平面
+  bool enable_tag_attribution = false;// true: 输出按 Box::tag 细分的稀疏子节点耦合电容表 (默认关闭零开销)
   int unit_cube_panels = 32;          // 3D 单位立方体单边离散面元数 N_p (取偶数使 z=0 恰为侧面分割线)
   double absorb_eps = 1e-6;           // 贴靠导体表面的吸收距离容差 (um)
   double default_inflate = 0.5;       // 某方向外侧无邻居导体时的默认高斯面外扩距离 (um)

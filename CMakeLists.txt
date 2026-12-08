@@ -30,6 +30,7 @@ endif()
 
 add_library(sfs STATIC
   src/sfs/core/Scene.cpp
+  src/sfs/core/SceneBuilder.cpp
   src/sfs/fdm/TensorGrid.cpp
   src/sfs/fdm/LinearSolver3D.cpp
   src/sfs/fdm/FDM2DSolver.cpp

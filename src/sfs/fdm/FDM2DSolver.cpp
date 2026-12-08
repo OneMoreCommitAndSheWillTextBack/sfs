@@ -50,6 +50,16 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
       max_cond_zr = std::max(max_cond_zr, b.zr);
     }
   }
+  for (const Box2D& g : scene.ground_shields) {
+    x_anchors.push_back(g.xl);
+    x_anchors.push_back(g.xr);
+    z_anchors.push_back(g.zl);
+    z_anchors.push_back(g.zr);
+
+    min_xl = std::min(min_xl, g.xl);
+    max_xr = std::max(max_xr, g.xr);
+    max_cond_zr = std::max(max_cond_zr, g.zr);
+  }
 
   double min_diel_z0 = std::numeric_limits<double>::infinity();
   double max_diel_z1 = -std::numeric_limits<double>::infinity();
@@ -105,6 +115,15 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
     return -1;
   };
 
+  auto is_in_ground_shield = [&](double x, double z) -> bool {
+    for (const Box2D& g : scene.ground_shields) {
+      if (x >= g.xl - tol && x <= g.xr + tol && z >= g.zl - tol && z <= g.zr + tol) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   int num_unk = 0;
   for (int k = 0; k < Nz; ++k) {
     for (int i = 0; i < Nx; ++i) {
@@ -113,7 +132,7 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
       if (cid >= 0) {
         node_cond[p] = cid;
         fixed_volt[p] = (cid == master_id) ? 1.0 : 0.0;
-      } else if (_config.ground_bottom && k == 0) {
+      } else if ((_config.ground_bottom && k == 0) || is_in_ground_shield(X[i], Z[k])) {
         node_cond[p] = -2;
         fixed_volt[p] = 0.0;
       } else {

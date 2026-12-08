@@ -46,6 +46,12 @@ SolveResult FRW2DSolver::solve(const Scene2D& scene, int master_id) const {
       scene_zr = std::max(scene_zr, b.zr);
     }
   }
+  for (const Box2D& g : scene.ground_shields) {
+    scene_xl = std::min(scene_xl, g.xl);
+    scene_xr = std::max(scene_xr, g.xr);
+    z_min = std::min(z_min, g.zl);
+    scene_zr = std::max(scene_zr, g.zr);
+  }
   const double cx_scene = 0.5 * (scene_xl + scene_xr);
   const double cz_scene = 0.5 * (z_min + scene_zr);
   const double kill_radius =
@@ -73,20 +79,28 @@ SolveResult FRW2DSolver::solve(const Scene2D& scene, int master_id) const {
     d_zn = std::min(d_zn, m_zl - z_min);
   }
 
-  for (int cid = 0; cid < n_cond; ++cid) {
-    if (cid == master_id) continue;
-    for (const Box2D& o : scene.conductors[cid].blocks) {
-      const double gap_xn = m_xl - o.xr;
-      const double gap_xp = o.xl - m_xr;
-      const double gap_zn = m_zl - o.zr;
-      const double gap_zp = o.zl - m_zr;
-      // 取主导分离轴的净间隙进行限幅，保证膨胀框既不碰正对邻居、也不吞入对角邻居
-      const double sep = std::max({gap_xn, gap_xp, gap_zn, gap_zp});
+  auto clamp_by_obstacle = [&](const Box2D& o) {
+    const double gap_xn = m_xl - o.xr;
+    const double gap_xp = o.xl - m_xr;
+    const double gap_zn = m_zl - o.zr;
+    const double gap_zp = o.zl - m_zr;
+    const double sep = std::max({gap_xn, gap_xp, gap_zn, gap_zp});
+    if (sep > 0.0) {
       if (gap_xn == sep) d_xn = std::min(d_xn, gap_xn);
       if (gap_xp == sep) d_xp = std::min(d_xp, gap_xp);
       if (gap_zn == sep) d_zn = std::min(d_zn, gap_zn);
       if (gap_zp == sep) d_zp = std::min(d_zp, gap_zp);
     }
+  };
+
+  for (int cid = 0; cid < n_cond; ++cid) {
+    if (cid == master_id) continue;
+    for (const Box2D& o : scene.conductors[cid].blocks) {
+      clamp_by_obstacle(o);
+    }
+  }
+  for (const Box2D& g : scene.ground_shields) {
+    clamp_by_obstacle(g);
   }
 
   const double gx_l = m_xl - 0.5 * d_xn;
@@ -138,6 +152,9 @@ SolveResult FRW2DSolver::solve(const Scene2D& scene, int master_id) const {
     for (const Box2D& b : scene.conductors[cid].blocks) {
       flat_boxes.push_back({b, cid});
     }
+  }
+  for (const Box2D& g : scene.ground_shields) {
+    flat_boxes.push_back({g, -1});  // 0V 接地屏蔽几何池
   }
 
   struct CircleQuery2D {

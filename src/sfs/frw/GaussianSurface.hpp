@@ -11,6 +11,7 @@ namespace sfs::frw {
 struct GaussSample3D {
   Point3D pos{};
   AxisDir normal_dir = AxisDir::ZP;
+  int src_tag = 0;  // 起点所属主导体子块的 Box3D::tag
 };
 
 /**
@@ -38,7 +39,8 @@ class GaussianSurface3D {
     AxisDir normal_dir = AxisDir::ZP;
     double eps = 0.0;            // 面片所在介质绝对介电常数 EPS0 * er
     double area = 0.0;           // 面片几何面积 (um^2)
-    int owner_block = 0;         // 所属主导体子块下标（供多块 VGSS 拒绝判定使用）
+    int owner_block = 0;         // 所属主导体子块下标
+    int src_tag = 0;             // 所属主导体子块 Box3D::tag
   };
 
   std::vector<Box3D> _inflated_boxes;  // 主导体各子块膨胀后的高斯盒

@@ -85,6 +85,9 @@ GaussianSurface3D::GaussianSurface3D(const Scene3D& scene,
       z_min = std::min(z_min, b.zl);
     }
   }
+  for (const Box3D& g : scene.ground_shields) {
+    z_min = std::min(z_min, g.zl);
+  }
 
   // 1. 对主导体的每个子块做中距膨胀（Mid-Distance Inflation）
   const auto& master_blocks = scene.conductors[master_id].blocks;
@@ -103,26 +106,33 @@ GaussianSurface3D::GaussianSurface3D(const Scene3D& scene,
       d_zn = std::min(d_zn, b.zl - z_min);
     }
 
+    auto clamp_by_obstacle = [&](const Box3D& o) {
+      const double gap_xn = b.xl - o.xr;
+      const double gap_xp = o.xl - b.xr;
+      const double gap_yn = b.yl - o.yr;
+      const double gap_yp = o.yl - b.yr;
+      const double gap_zn = b.zl - o.zr;
+      const double gap_zp = o.zl - b.zr;
+
+      const double sep = std::max({gap_xn, gap_xp, gap_yn, gap_yp, gap_zn, gap_zp});
+      if (sep > 0.0) {
+        if (gap_xn == sep) d_xn = std::min(d_xn, gap_xn);
+        if (gap_xp == sep) d_xp = std::min(d_xp, gap_xp);
+        if (gap_yn == sep) d_yn = std::min(d_yn, gap_yn);
+        if (gap_yp == sep) d_yp = std::min(d_yp, gap_yp);
+        if (gap_zn == sep) d_zn = std::min(d_zn, gap_zn);
+        if (gap_zp == sep) d_zp = std::min(d_zp, gap_zp);
+      }
+    };
+
     for (int cid = 0; cid < n_cond; ++cid) {
       if (cid == master_id) continue;
       for (const Box3D& o : scene.conductors[cid].blocks) {
-        const double gap_xn = b.xl - o.xr;
-        const double gap_xp = o.xl - b.xr;
-        const double gap_yn = b.yl - o.yr;
-        const double gap_yp = o.yl - b.yr;
-        const double gap_zn = b.zl - o.zr;
-        const double gap_zp = o.zl - b.zr;
-
-        const double sep = std::max({gap_xn, gap_xp, gap_yn, gap_yp, gap_zn, gap_zp});
-        if (sep > 0.0) {
-          if (gap_xn == sep) d_xn = std::min(d_xn, gap_xn);
-          if (gap_xp == sep) d_xp = std::min(d_xp, gap_xp);
-          if (gap_yn == sep) d_yn = std::min(d_yn, gap_yn);
-          if (gap_yp == sep) d_yp = std::min(d_yp, gap_yp);
-          if (gap_zn == sep) d_zn = std::min(d_zn, gap_zn);
-          if (gap_zp == sep) d_zp = std::min(d_zp, gap_zp);
-        }
+        clamp_by_obstacle(o);
       }
+    }
+    for (const Box3D& g : scene.ground_shields) {
+      clamp_by_obstacle(g);
     }
 
     _inflated_boxes.emplace_back(
@@ -142,17 +152,31 @@ GaussianSurface3D::GaussianSurface3D(const Scene3D& scene,
     for (std::size_t j = 0; j < _inflated_boxes.size(); ++j) {
       if (static_cast<int>(j) == owner) continue;
       const Box3D& sb = _inflated_boxes[j];
+      const bool is_pos = (dir == AxisDir::XP || dir == AxisDir::YP || dir == AxisDir::ZP);
+      const bool j_has_priority = (static_cast<int>(j) < owner);
+
+      auto should_clip = [&](double sb_lo, double sb_hi) -> bool {
+        // 1. 严格埋入兄弟膨胀盒内部
+        if (fixed_c > sb_lo + kEps && fixed_c < sb_hi - kEps) return true;
+        // 2. 与兄弟膨胀盒反向贴合的内部隔墙（两侧外法向相对抵消）
+        if (is_pos && std::abs(fixed_c - sb_lo) <= kEps) return true;
+        if (!is_pos && std::abs(fixed_c - sb_hi) <= kEps) return true;
+        // 3. 与兄弟膨胀盒同向共面的外墙重叠区（按 j < owner 唯一归属，杜绝面积重复累加！）
+        if (j_has_priority && is_pos && std::abs(fixed_c - sb_hi) <= kEps) return true;
+        if (j_has_priority && !is_pos && std::abs(fixed_c - sb_lo) <= kEps) return true;
+        return false;
+      };
 
       if (dir == AxisDir::XN || dir == AxisDir::XP) {
-        if (fixed_c > sb.xl + kEps && fixed_c < sb.xr - kEps) {
+        if (should_clip(sb.xl, sb.xr)) {
           subtract_rect_2d(pieces, sb.yl, sb.yr, sb.zl, sb.zr);
         }
       } else if (dir == AxisDir::YN || dir == AxisDir::YP) {
-        if (fixed_c > sb.yl + kEps && fixed_c < sb.yr - kEps) {
+        if (should_clip(sb.yl, sb.yr)) {
           subtract_rect_2d(pieces, sb.xl, sb.xr, sb.zl, sb.zr);
         }
       } else {
-        if (fixed_c > sb.zl + kEps && fixed_c < sb.zr - kEps) {
+        if (should_clip(sb.zl, sb.zr)) {
           subtract_rect_2d(pieces, sb.xl, sb.xr, sb.yl, sb.yr);
         }
       }
@@ -170,7 +194,7 @@ GaussianSurface3D::GaussianSurface3D(const Scene3D& scene,
       } else {
         rect_box = Box3D(r.u0, r.v0, fixed_c, r.u1, r.v1, fixed_c);
       }
-      _panels.push_back({rect_box, dir, eps, area, owner});
+      _panels.push_back({rect_box, dir, eps, area, owner, master_blocks[static_cast<std::size_t>(owner)].tag});
     }
   };
 
@@ -242,7 +266,7 @@ GaussSample3D GaussianSurface3D::sample_point(Rng& rng) const {
       (r.yr > r.yl) ? rng.uniform(r.yl, r.yr) : r.yl,
       (r.zr > r.zl) ? rng.uniform(r.zl, r.zr) : r.zl,
   };
-  return {pos, gp.normal_dir};
+  return {pos, gp.normal_dir, gp.src_tag};
 }
 
 }  // namespace sfs::frw
