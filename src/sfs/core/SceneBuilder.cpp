@@ -2,8 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
-#include <stdexcept>
 #include <utility>
+
+#include "sfs/core/Status.hpp"
 
 namespace sfs {
 
@@ -53,11 +54,11 @@ Box3D make_clean_box3d(
 // ============================================================================
 std::vector<Box2D> decompose_rectilinear_polygon_2d(const std::vector<Point2D>& vertices, int tag) {
   if (vertices.size() < 4) {
-    throw std::invalid_argument(
-        "sfs::decompose_rectilinear_polygon_2d(): rectilinear polygon needs at least 4 vertices");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::decompose_rectilinear_polygon_2d(): rectilinear polygon needs at least 4 vertices"));
   }
 
-  // 滤除相邻重复顶点（包括首尾闭合重复点）
   std::vector<Point2D> pts;
   pts.reserve(vertices.size());
   for (const Point2D& p : vertices) {
@@ -71,8 +72,9 @@ std::vector<Box2D> decompose_rectilinear_polygon_2d(const std::vector<Point2D>& 
     pts.pop_back();
   }
   if (pts.size() < 4) {
-    throw std::invalid_argument(
-        "sfs::decompose_rectilinear_polygon_2d(): degenerate rectilinear polygon");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::decompose_rectilinear_polygon_2d(): degenerate rectilinear polygon"));
   }
 
   struct VertEdge {
@@ -95,8 +97,9 @@ std::vector<Box2D> decompose_rectilinear_polygon_2d(const std::vector<Point2D>& 
     const double dx = std::abs(b.x - a.x);
     const double dy = std::abs(b.y - a.y);
     if (dx > 1e-8 && dy > 1e-8) {
-      throw std::invalid_argument(
-          "sfs::decompose_rectilinear_polygon_2d(): non-orthogonal (diagonal) edge detected");
+      throw_status_error(Status::error(
+          ErrorCode::InvalidGeometry,
+          "sfs::decompose_rectilinear_polygon_2d(): non-orthogonal (diagonal) edge detected"));
     }
     if (dy > kGeomEps) {
       vedges.push_back({0.5 * (a.x + b.x), std::min(a.y, b.y), std::max(a.y, b.y)});
@@ -128,8 +131,9 @@ std::vector<Box2D> decompose_rectilinear_polygon_2d(const std::vector<Point2D>& 
     }
     std::sort(x_cross.begin(), x_cross.end());
     if ((x_cross.size() % 2) != 0) {
-      throw std::invalid_argument(
-          "sfs::decompose_rectilinear_polygon_2d(): self-intersecting or unclosed polygon");
+      throw_status_error(Status::error(
+          ErrorCode::InvalidGeometry,
+          "sfs::decompose_rectilinear_polygon_2d(): self-intersecting or unclosed polygon"));
     }
 
     std::vector<Box2D> next_active;
@@ -138,14 +142,13 @@ std::vector<Box2D> decompose_rectilinear_polygon_2d(const std::vector<Point2D>& 
       const double xr = x_cross[k + 1];
       if (xr <= xl + kGeomEps) continue;
 
-      // 尝试与上一水平带具有完全相同 [xl, xr] 区间的矩形纵向合并，保证输出最简矩形数
       bool merged = false;
       for (std::size_t a_idx = 0; a_idx < active_rects.size(); ++a_idx) {
         Box2D& ar = active_rects[a_idx];
         if (std::abs(ar.xl - xl) <= 1e-9 && std::abs(ar.xr - xr) <= 1e-9 &&
             std::abs(ar.zr - ya) <= 1e-9) {
           next_active.push_back(Box2D(ar.xl, ar.zl, ar.xr, yb, tag));
-          ar.xr = ar.xl;  // 标记已合并消费
+          ar.xr = ar.xl;
           merged = true;
           break;
         }
@@ -176,7 +179,9 @@ std::vector<Box2D> decompose_rectilinear_polygon_2d(const std::vector<Point2D>& 
 // ============================================================================
 SceneBuilder2D::SceneBuilder2D(double unit_to_um) : _unit_to_um(unit_to_um) {
   if (!(_unit_to_um > 0.0) || !std::isfinite(_unit_to_um)) {
-    throw std::invalid_argument("sfs::SceneBuilder2D: unit_to_um must be finite and positive");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidConfig,
+        "sfs::SceneBuilder2D: unit_to_um must be finite and positive"));
   }
 }
 
@@ -184,9 +189,30 @@ void SceneBuilder2D::set_base_z(double z_base) {
   _cur_z_um = z_base * _unit_to_um;
 }
 
+void SceneBuilder2D::set_background_er(double er) {
+  if (!(std::isfinite(er) && er > 0.0)) {
+    throw_status_error(Status::error(
+        ErrorCode::InvalidDielectric,
+        "sfs::SceneBuilder2D::set_background_er(): er must be finite and positive"));
+  }
+  _scene.background_er = er;
+}
+
+void SceneBuilder2D::set_boundary(const DomainBoundary2D& boundary) {
+  DomainBoundary2D scaled = boundary;
+  if (scaled.explicit_domain.has_value()) {
+    const Box2D& d = *scaled.explicit_domain;
+    scaled.explicit_domain = make_clean_box2d(
+        d.xl * _unit_to_um, d.zl * _unit_to_um, d.xr * _unit_to_um, d.zr * _unit_to_um, d.tag);
+  }
+  _scene.boundary = scaled;
+}
+
 ElevationBand SceneBuilder2D::stack_dielectric(double thickness, double er) {
   if (!(thickness > 0.0) || !(er > 0.0)) {
-    throw std::invalid_argument("sfs::SceneBuilder2D::stack_dielectric(): invalid thickness or er");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidDielectric,
+        "sfs::SceneBuilder2D::stack_dielectric(): invalid thickness or er"));
   }
   const double z0_user = _cur_z_um / _unit_to_um;
   const double dz_um = thickness * _unit_to_um;
@@ -209,10 +235,36 @@ void SceneBuilder2D::add_dielectric_layer(double z0, double z1, double er) {
   const double z0_um = z0 * _unit_to_um;
   const double z1_um = z1 * _unit_to_um;
   if (!(z1_um > z0_um + kGeomEps) || !(er > 0.0)) {
-    throw std::invalid_argument("sfs::SceneBuilder2D::add_dielectric_layer(): invalid bounds or er");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidDielectric,
+        "sfs::SceneBuilder2D::add_dielectric_layer(): invalid bounds or er"));
   }
   _scene.dielectric_layers.emplace_back(z0_um, z1_um, er);
   _cur_z_um = std::max(_cur_z_um, z1_um);
+}
+
+void SceneBuilder2D::add_dielectric_region(
+    double xl, double zl, double xr, double zr, double er, int priority) {
+  if (!(std::isfinite(er) && er > 0.0)) {
+    throw_status_error(Status::error(
+        ErrorCode::InvalidDielectric,
+        "sfs::SceneBuilder2D::add_dielectric_region(): er must be positive"));
+  }
+  const Box2D b = make_clean_box2d(
+      xl * _unit_to_um, zl * _unit_to_um, xr * _unit_to_um, zr * _unit_to_um, 0);
+  if (b.xr > b.xl + kGeomEps && b.zr > b.zl + kGeomEps) {
+    _scene.dielectric_regions.emplace_back(b, er, priority);
+  }
+}
+
+void SceneBuilder2D::add_dielectric_region_on_band(
+    int band_id, double xl, double xr, double er, int priority) {
+  if (band_id < 0 || static_cast<std::size_t>(band_id) >= _bands_um.size()) {
+    throw_status_error(Status::error(
+        ErrorCode::IndexOutOfRange, "sfs::SceneBuilder2D: band_id out of range"));
+  }
+  const ElevationBand& b = _bands_um[static_cast<std::size_t>(band_id)];
+  add_dielectric_region(xl, b.z0 / _unit_to_um, xr, b.z1 / _unit_to_um, er, priority);
 }
 
 int SceneBuilder2D::define_elevation_band(double z0, double z1) {
@@ -220,14 +272,20 @@ int SceneBuilder2D::define_elevation_band(double z0, double z1) {
   const double z0_um = z0 * _unit_to_um;
   const double z1_um = z1 * _unit_to_um;
   if (!(z1_um > z0_um + kGeomEps)) {
-    throw std::invalid_argument("sfs::SceneBuilder2D::define_elevation_band(): z1 <= z0");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::SceneBuilder2D::define_elevation_band(): z1 <= z0"));
   }
   _bands_um.emplace_back(z0_um, z1_um);
   return static_cast<int>(_bands_um.size() - 1);
 }
 
 ElevationBand SceneBuilder2D::elevation_band(int band_id) const {
-  const ElevationBand& b = _bands_um.at(static_cast<std::size_t>(band_id));
+  if (band_id < 0 || static_cast<std::size_t>(band_id) >= _bands_um.size()) {
+    throw_status_error(Status::error(
+        ErrorCode::IndexOutOfRange, "sfs::SceneBuilder2D: band_id out of range"));
+  }
+  const ElevationBand& b = _bands_um[static_cast<std::size_t>(band_id)];
   return ElevationBand(b.z0 / _unit_to_um, b.z1 / _unit_to_um);
 }
 
@@ -240,7 +298,9 @@ int SceneBuilder2D::add_conductor(std::string name) {
 void SceneBuilder2D::add_box(
     int cond_id, double xl, double zl, double xr, double zr, int tag) {
   if (cond_id < 0 || static_cast<std::size_t>(cond_id) >= _scene.conductors.size()) {
-    throw std::out_of_range("sfs::SceneBuilder2D::add_box(): cond_id out of range");
+    throw_status_error(Status::error(
+        ErrorCode::IndexOutOfRange,
+        "sfs::SceneBuilder2D::add_box(): cond_id out of range"));
   }
   const Box2D b = make_clean_box2d(
       xl * _unit_to_um, zl * _unit_to_um, xr * _unit_to_um, zr * _unit_to_um, tag);
@@ -250,8 +310,46 @@ void SceneBuilder2D::add_box(
 }
 
 void SceneBuilder2D::add_box_on_band(int cond_id, int band_id, double xl, double xr, int tag) {
-  const ElevationBand& b = _bands_um.at(static_cast<std::size_t>(band_id));
-  add_box(cond_id, xl, b.z0 / _unit_to_um, xr, b.z1 / _unit_to_um, tag);
+  const ElevationBand b = elevation_band(band_id);
+  add_box(cond_id, xl, b.z0, xr, b.z1, tag);
+}
+
+void SceneBuilder2D::add_trapezoid_box(int cond_id,
+                                       double center_x,
+                                       double mid_width,
+                                       double zl,
+                                       double zr,
+                                       double side_tangent,
+                                       int num_slices,
+                                       int tag) {
+  if (cond_id < 0 || static_cast<std::size_t>(cond_id) >= _scene.conductors.size()) {
+    throw_status_error(Status::error(
+        ErrorCode::IndexOutOfRange,
+        "sfs::SceneBuilder2D::add_trapezoid_box(): cond_id out of range"));
+  }
+  if (zl > zr) std::swap(zl, zr);
+  const double h = zr - zl;
+  if (!(mid_width > 0.0) || !(h > 0.0) || num_slices < 1) {
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::SceneBuilder2D::add_trapezoid_box(): invalid width, height, or num_slices"));
+  }
+  const double top_w = mid_width + side_tangent * h;
+  const double bot_w = mid_width - side_tangent * h;
+  if (!(top_w > 0.0 && bot_w > 0.0)) {
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::SceneBuilder2D::add_trapezoid_box(): side_tangent causes non-positive top/bottom width"));
+  }
+  const double z_center = 0.5 * (zl + zr);
+  const double dz = h / static_cast<double>(num_slices);
+  for (int s = 0; s < num_slices; ++s) {
+    const double za = zl + static_cast<double>(s) * dz;
+    const double zb = (s + 1 == num_slices) ? zr : (zl + static_cast<double>(s + 1) * dz);
+    const double zm = 0.5 * (za + zb);
+    const double ws = mid_width + 2.0 * side_tangent * (zm - z_center);
+    add_box(cond_id, center_x - 0.5 * ws, za, center_x + 0.5 * ws, zb, tag);
+  }
 }
 
 void SceneBuilder2D::add_ground_box(double xl, double zl, double xr, double zr, int tag) {
@@ -263,8 +361,34 @@ void SceneBuilder2D::add_ground_box(double xl, double zl, double xr, double zr, 
 }
 
 void SceneBuilder2D::add_ground_box_on_band(int band_id, double xl, double xr, int tag) {
-  const ElevationBand& b = _bands_um.at(static_cast<std::size_t>(band_id));
-  add_ground_box(xl, b.z0 / _unit_to_um, xr, b.z1 / _unit_to_um, tag);
+  const ElevationBand b = elevation_band(band_id);
+  add_ground_box(xl, b.z0, xr, b.z1, tag);
+}
+
+int SceneBuilder2D::add_floating_conductor(std::string name) {
+  _scene.floating_conductors.emplace_back();
+  _scene.floating_conductors.back().name = std::move(name);
+  return static_cast<int>(_scene.floating_conductors.size() - 1);
+}
+
+void SceneBuilder2D::add_floating_box(
+    int float_id, double xl, double zl, double xr, double zr, int tag) {
+  if (float_id < 0 || static_cast<std::size_t>(float_id) >= _scene.floating_conductors.size()) {
+    throw_status_error(Status::error(
+        ErrorCode::IndexOutOfRange,
+        "sfs::SceneBuilder2D::add_floating_box(): float_id out of range"));
+  }
+  const Box2D b = make_clean_box2d(
+      xl * _unit_to_um, zl * _unit_to_um, xr * _unit_to_um, zr * _unit_to_um, tag);
+  if (b.xr > b.xl + kGeomEps && b.zr > b.zl + kGeomEps) {
+    _scene.floating_conductors[static_cast<std::size_t>(float_id)].blocks.push_back(b);
+  }
+}
+
+void SceneBuilder2D::add_floating_box_on_band(
+    int float_id, int band_id, double xl, double xr, int tag) {
+  const ElevationBand b = elevation_band(band_id);
+  add_floating_box(float_id, xl, b.z0, xr, b.z1, tag);
 }
 
 void SceneBuilder2D::sanitize_scene(Scene2D& s) {
@@ -289,7 +413,9 @@ Scene2D SceneBuilder2D::build() && {
 // ============================================================================
 SceneBuilder3D::SceneBuilder3D(double unit_to_um) : _unit_to_um(unit_to_um) {
   if (!(_unit_to_um > 0.0) || !std::isfinite(_unit_to_um)) {
-    throw std::invalid_argument("sfs::SceneBuilder3D: unit_to_um must be finite and positive");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidConfig,
+        "sfs::SceneBuilder3D: unit_to_um must be finite and positive"));
   }
 }
 
@@ -297,9 +423,35 @@ void SceneBuilder3D::set_base_z(double z_base) {
   _cur_z_um = z_base * _unit_to_um;
 }
 
+void SceneBuilder3D::set_background_er(double er) {
+  if (!(std::isfinite(er) && er > 0.0)) {
+    throw_status_error(Status::error(
+        ErrorCode::InvalidDielectric,
+        "sfs::SceneBuilder3D::set_background_er(): er must be finite and positive"));
+  }
+  _scene.background_er = er;
+}
+
+void SceneBuilder3D::set_boundary(const DomainBoundary3D& boundary) {
+  DomainBoundary3D scaled = boundary;
+  if (scaled.explicit_domain.has_value()) {
+    const Box3D& d = *scaled.explicit_domain;
+    scaled.explicit_domain = make_clean_box3d(d.xl * _unit_to_um,
+                                              d.yl * _unit_to_um,
+                                              d.zl * _unit_to_um,
+                                              d.xr * _unit_to_um,
+                                              d.yr * _unit_to_um,
+                                              d.zr * _unit_to_um,
+                                              d.tag);
+  }
+  _scene.boundary = scaled;
+}
+
 ElevationBand SceneBuilder3D::stack_dielectric(double thickness, double er) {
   if (!(thickness > 0.0) || !(er > 0.0)) {
-    throw std::invalid_argument("sfs::SceneBuilder3D::stack_dielectric(): invalid thickness or er");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidDielectric,
+        "sfs::SceneBuilder3D::stack_dielectric(): invalid thickness or er"));
   }
   const double z0_user = _cur_z_um / _unit_to_um;
   const double dz_um = thickness * _unit_to_um;
@@ -322,10 +474,48 @@ void SceneBuilder3D::add_dielectric_layer(double z0, double z1, double er) {
   const double z0_um = z0 * _unit_to_um;
   const double z1_um = z1 * _unit_to_um;
   if (!(z1_um > z0_um + kGeomEps) || !(er > 0.0)) {
-    throw std::invalid_argument("sfs::SceneBuilder3D::add_dielectric_layer(): invalid bounds or er");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidDielectric,
+        "sfs::SceneBuilder3D::add_dielectric_layer(): invalid bounds or er"));
   }
   _scene.dielectric_layers.emplace_back(z0_um, z1_um, er);
   _cur_z_um = std::max(_cur_z_um, z1_um);
+}
+
+void SceneBuilder3D::add_dielectric_region(const Box3D& box, double er, int priority) {
+  add_dielectric_region(box.xl, box.yl, box.zl, box.xr, box.yr, box.zr, er, priority);
+}
+
+void SceneBuilder3D::add_dielectric_region(double xl,
+                                           double yl,
+                                           double zl,
+                                           double xr,
+                                           double yr,
+                                           double zr,
+                                           double er,
+                                           int priority) {
+  if (!(std::isfinite(er) && er > 0.0)) {
+    throw_status_error(Status::error(
+        ErrorCode::InvalidDielectric,
+        "sfs::SceneBuilder3D::add_dielectric_region(): er must be positive"));
+  }
+  const Box3D b = make_clean_box3d(xl * _unit_to_um,
+                                   yl * _unit_to_um,
+                                   zl * _unit_to_um,
+                                   xr * _unit_to_um,
+                                   yr * _unit_to_um,
+                                   zr * _unit_to_um,
+                                   0);
+  if (b.xr > b.xl + kGeomEps && b.yr > b.yl + kGeomEps && b.zr > b.zl + kGeomEps) {
+    _scene.dielectric_regions.emplace_back(b, er, priority);
+  }
+}
+
+void SceneBuilder3D::add_dielectric_region_on_band(
+    int band_id, double xl, double yl, double xr, double yr, double er, int priority) {
+  const ElevationBand b_um = band_um_checked(band_id);
+  add_dielectric_region(
+      xl, yl, b_um.z0 / _unit_to_um, xr, yr, b_um.z1 / _unit_to_um, er, priority);
 }
 
 int SceneBuilder3D::define_elevation_band(double z0, double z1) {
@@ -333,7 +523,9 @@ int SceneBuilder3D::define_elevation_band(double z0, double z1) {
   const double z0_um = z0 * _unit_to_um;
   const double z1_um = z1 * _unit_to_um;
   if (!(z1_um > z0_um + kGeomEps)) {
-    throw std::invalid_argument("sfs::SceneBuilder3D::define_elevation_band(): z1 <= z0");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::SceneBuilder3D::define_elevation_band(): z1 <= z0"));
   }
   _bands_um.emplace_back(z0_um, z1_um);
   return static_cast<int>(_bands_um.size() - 1);
@@ -346,16 +538,26 @@ ElevationBand SceneBuilder3D::elevation_band(int band_id) const {
 
 ElevationBand SceneBuilder3D::band_um_checked(int band_id) const {
   if (band_id < 0 || static_cast<std::size_t>(band_id) >= _bands_um.size()) {
-    throw std::out_of_range("sfs::SceneBuilder3D: band_id out of range");
+    throw_status_error(Status::error(
+        ErrorCode::IndexOutOfRange, "sfs::SceneBuilder3D: band_id out of range"));
   }
   return _bands_um[static_cast<std::size_t>(band_id)];
 }
 
 Conductor3D& SceneBuilder3D::conductor_checked(int cond_id) {
   if (cond_id < 0 || static_cast<std::size_t>(cond_id) >= _scene.conductors.size()) {
-    throw std::out_of_range("sfs::SceneBuilder3D: cond_id out of range");
+    throw_status_error(Status::error(
+        ErrorCode::IndexOutOfRange, "sfs::SceneBuilder3D: cond_id out of range"));
   }
   return _scene.conductors[static_cast<std::size_t>(cond_id)];
+}
+
+Conductor3D& SceneBuilder3D::floating_conductor_checked(int float_id) {
+  if (float_id < 0 || static_cast<std::size_t>(float_id) >= _scene.floating_conductors.size()) {
+    throw_status_error(Status::error(
+        ErrorCode::IndexOutOfRange, "sfs::SceneBuilder3D: float_id out of range"));
+  }
+  return _scene.floating_conductors[static_cast<std::size_t>(float_id)];
 }
 
 int SceneBuilder3D::add_conductor(std::string name) {
@@ -404,6 +606,42 @@ void SceneBuilder3D::add_box_on_band(
   }
 }
 
+void SceneBuilder3D::add_trapezoid_segment(int cond_id,
+                                           Point2D p0,
+                                           Point2D p1,
+                                           double mid_width,
+                                           double z0,
+                                           double z1,
+                                           double side_tangent,
+                                           int num_slices,
+                                           WireEndCap cap,
+                                           int tag) {
+  (void)conductor_checked(cond_id);
+  if (z0 > z1) std::swap(z0, z1);
+  const double h = z1 - z0;
+  if (!(mid_width > 0.0) || !(h > 0.0) || num_slices < 1) {
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::SceneBuilder3D::add_trapezoid_segment(): invalid width, height, or num_slices"));
+  }
+  const double top_w = mid_width + side_tangent * h;
+  const double bot_w = mid_width - side_tangent * h;
+  if (!(top_w > 0.0 && bot_w > 0.0)) {
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::SceneBuilder3D::add_trapezoid_segment(): side_tangent causes non-positive width"));
+  }
+  const double z_center = 0.5 * (z0 + z1);
+  const double dz = h / static_cast<double>(num_slices);
+  for (int s = 0; s < num_slices; ++s) {
+    const double za = z0 + static_cast<double>(s) * dz;
+    const double zb = (s + 1 == num_slices) ? z1 : (z0 + static_cast<double>(s + 1) * dz);
+    const double zm = 0.5 * (za + zb);
+    const double ws = mid_width + 2.0 * side_tangent * (zm - z_center);
+    add_manhattan_segment(cond_id, p0, p1, ws, za, zb, cap, tag);
+  }
+}
+
 void SceneBuilder3D::add_ground_box(const Box3D& box) {
   add_ground_box(box.xl, box.yl, box.zl, box.xr, box.yr, box.zr, box.tag);
 }
@@ -429,6 +667,48 @@ void SceneBuilder3D::add_ground_box_on_band(
       xl * _unit_to_um, yl * _unit_to_um, b_um.z0, xr * _unit_to_um, yr * _unit_to_um, b_um.z1, tag);
   if (b.xr > b.xl + kGeomEps && b.yr > b.yl + kGeomEps && b.zr > b.zl + kGeomEps) {
     _scene.ground_shields.push_back(b);
+  }
+}
+
+int SceneBuilder3D::add_floating_conductor(std::string name) {
+  _scene.floating_conductors.emplace_back();
+  _scene.floating_conductors.back().name = std::move(name);
+  return static_cast<int>(_scene.floating_conductors.size() - 1);
+}
+
+void SceneBuilder3D::add_floating_box(int float_id, const Box3D& box) {
+  add_floating_box(float_id, box.xl, box.yl, box.zl, box.xr, box.yr, box.zr, box.tag);
+}
+
+void SceneBuilder3D::add_floating_box(int float_id,
+                                      double xl,
+                                      double yl,
+                                      double zl,
+                                      double xr,
+                                      double yr,
+                                      double zr,
+                                      int tag) {
+  Conductor3D& fc = floating_conductor_checked(float_id);
+  const Box3D b = make_clean_box3d(xl * _unit_to_um,
+                                   yl * _unit_to_um,
+                                   zl * _unit_to_um,
+                                   xr * _unit_to_um,
+                                   yr * _unit_to_um,
+                                   zr * _unit_to_um,
+                                   tag);
+  if (b.xr > b.xl + kGeomEps && b.yr > b.yl + kGeomEps && b.zr > b.zl + kGeomEps) {
+    fc.blocks.push_back(b);
+  }
+}
+
+void SceneBuilder3D::add_floating_box_on_band(
+    int float_id, int band_id, double xl, double yl, double xr, double yr, int tag) {
+  const ElevationBand b_um = band_um_checked(band_id);
+  Conductor3D& fc = floating_conductor_checked(float_id);
+  const Box3D b = make_clean_box3d(
+      xl * _unit_to_um, yl * _unit_to_um, b_um.z0, xr * _unit_to_um, yr * _unit_to_um, b_um.z1, tag);
+  if (b.xr > b.xl + kGeomEps && b.yr > b.yl + kGeomEps && b.zr > b.zl + kGeomEps) {
+    fc.blocks.push_back(b);
   }
 }
 
@@ -476,11 +756,14 @@ void SceneBuilder3D::add_manhattan_path(int cond_id,
   Conductor3D& cond = conductor_checked(cond_id);
   if (points.size() < 2) return;
   if (!(width > 0.0)) {
-    throw std::invalid_argument("sfs::SceneBuilder3D::add_manhattan_path(): width must be positive");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::SceneBuilder3D::add_manhattan_path(): width must be positive"));
   }
   if (!segment_tags.empty() && segment_tags.size() != points.size() - 1) {
-    throw std::invalid_argument(
-        "sfs::SceneBuilder3D::add_manhattan_path(): segment_tags size must equal points.size() - 1");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::SceneBuilder3D::add_manhattan_path(): segment_tags size must equal points.size() - 1"));
   }
 
   if (z0 > z1) std::swap(z0, z1);
@@ -494,7 +777,7 @@ void SceneBuilder3D::add_manhattan_path(int cond_id,
     Point2D a;
     Point2D b;
     bool horiz = true;
-    int dir = 1;  // +1 或 -1
+    int dir = 1;
     int tag = 0;
   };
 
@@ -507,14 +790,14 @@ void SceneBuilder3D::add_manhattan_path(int cond_id,
     const double dy = b.y - a.y;
     if (std::abs(dx) <= kGeomEps && std::abs(dy) <= kGeomEps) continue;
     if (std::abs(dx) > 1e-8 && std::abs(dy) > 1e-8) {
-      throw std::invalid_argument(
-          "sfs::SceneBuilder3D::add_manhattan_path(): non-Manhattan diagonal segment detected");
+      throw_status_error(Status::error(
+          ErrorCode::InvalidGeometry,
+          "sfs::SceneBuilder3D::add_manhattan_path(): non-Manhattan diagonal segment detected"));
     }
     const bool horiz = (std::abs(dx) >= std::abs(dy));
     const int dir = horiz ? ((dx >= 0.0) ? 1 : -1) : ((dy >= 0.0) ? 1 : -1);
     const int stag = segment_tags.empty() ? 0 : segment_tags[i];
 
-    // 若相邻两段同轴同向且拥有相同 tag，直接合并为一段长直线
     if (!segs.empty() && segs.back().horiz == horiz && segs.back().dir == dir &&
         segs.back().tag == stag) {
       segs.back().b = b;
@@ -528,24 +811,20 @@ void SceneBuilder3D::add_manhattan_path(int cond_id,
   const std::size_t m = segs.size();
   for (std::size_t k = 0; k < m; ++k) {
     const RawSeg& s = segs[k];
-    // start_ext > 0 表示从起点反向外延；start_ext < 0 表示在 90° 拐角处向内退让 hw 消除重叠！
     double start_ext = 0.0;
     double end_ext = 0.0;
 
     if (k == 0) {
       start_ext = (cap == WireEndCap::HalfWidth) ? hw : 0.0;
     } else if (segs[k - 1].horiz != s.horiz) {
-      // 90° 拐角：前一段已外延 hw 完整覆盖拐角方块，当前段起点退让 hw 做到严格零重叠无缝拼接！
       start_ext = -hw;
     } else {
-      // 同轴不同 tag 分段点：在节点坐标处平齐相接（零缝隙、零重叠）
       start_ext = 0.0;
     }
 
     if (k + 1 == m) {
       end_ext = (cap == WireEndCap::HalfWidth) ? hw : 0.0;
     } else if (segs[k + 1].horiz != s.horiz) {
-      // 90° 拐角：由前一段延伸 +hw 包住整个拐角方块
       end_ext = +hw;
     } else {
       end_ext = 0.0;
@@ -598,8 +877,9 @@ void SceneBuilder3D::add_ground_manhattan_segment_on_band(int band_id,
                                                           WireEndCap cap,
                                                           int tag) {
   if (!(width > 0.0)) {
-    throw std::invalid_argument(
-        "sfs::SceneBuilder3D::add_ground_manhattan_segment_on_band(): width must be positive");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::SceneBuilder3D::add_ground_manhattan_segment_on_band(): width must be positive"));
   }
   const ElevationBand b_um = band_um_checked(band_id);
   const double ax = p0.x * _unit_to_um;
@@ -610,8 +890,9 @@ void SceneBuilder3D::add_ground_manhattan_segment_on_band(int band_id,
   const double dy = by - ay;
   if (std::abs(dx) <= kGeomEps && std::abs(dy) <= kGeomEps) return;
   if (std::abs(dx) > 1e-8 && std::abs(dy) > 1e-8) {
-    throw std::invalid_argument(
-        "sfs::SceneBuilder3D::add_ground_manhattan_segment_on_band(): diagonal segment");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::SceneBuilder3D::add_ground_manhattan_segment_on_band(): diagonal segment"));
   }
   const double hw = 0.5 * width * _unit_to_um;
   const double ext = (cap == WireEndCap::HalfWidth) ? hw : 0.0;
@@ -672,7 +953,9 @@ void SceneBuilder3D::add_via_array(int cond_id,
                                    int tag) {
   Conductor3D& cond = conductor_checked(cond_id);
   if (rows <= 0 || cols <= 0 || !(cut_wx > 0.0) || !(cut_wy > 0.0)) {
-    throw std::invalid_argument("sfs::SceneBuilder3D::add_via_array(): invalid via dimensions");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::SceneBuilder3D::add_via_array(): invalid via dimensions"));
   }
   if (z0 > z1) std::swap(z0, z1);
   const double zl_um = z0 * _unit_to_um;

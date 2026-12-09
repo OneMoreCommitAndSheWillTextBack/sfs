@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "sfs/core/Boundary.hpp"
 #include "sfs/core/Scene.hpp"
 #include "sfs/core/Types.hpp"
 
@@ -35,12 +36,22 @@ class SceneBuilder2D {
   void set_base_z(double z_base);
   double current_top_z() const noexcept { return _cur_z_um / _unit_to_um; }
 
+  void set_background_er(double er);
+  void set_boundary(const DomainBoundary2D& boundary);
+
   void reserve_conductors(std::size_t n) { _scene.conductors.reserve(n); }
   void reserve_ground_shields(std::size_t n) { _scene.ground_shields.reserve(n); }
+  void reserve_floating_conductors(std::size_t n) { _scene.floating_conductors.reserve(n); }
+  void reserve_dielectric_regions(std::size_t n) { _scene.dielectric_regions.reserve(n); }
 
   // 自底向上按厚度堆叠平面介质层（相邻同介电常数层自动合并），返回该层在输入单位下的高度带
   ElevationBand stack_dielectric(double thickness, double er);
   void add_dielectric_layer(double z0, double z1, double er);
+
+  // 局部覆盖异质介质块（共形介质 / 侧壁损伤层 / 线间气隙）
+  void add_dielectric_region(double xl, double zl, double xr, double zr, double er, int priority = 0);
+  void add_dielectric_region_on_band(
+      int band_id, double xl, double xr, double er, int priority = 0);
 
   int define_elevation_band(double z0, double z1);
   ElevationBand elevation_band(int band_id) const;
@@ -49,8 +60,23 @@ class SceneBuilder2D {
   void add_box(int cond_id, double xl, double zl, double xr, double zr, int tag = 0);
   void add_box_on_band(int cond_id, int band_id, double xl, double xr, int tag = 0);
 
+  // 梯形截面导线等截面积分层剖分（对接工艺 side_tangent: top_w = mid_w + side_tangent * h, bot_w = mid_w - side_tangent * h）
+  void add_trapezoid_box(int cond_id,
+                         double center_x,
+                         double mid_width,
+                         double zl,
+                         double zr,
+                         double side_tangent,
+                         int num_slices = 3,
+                         int tag = 0);
+
   void add_ground_box(double xl, double zl, double xr, double zr, int tag = 0);
   void add_ground_box_on_band(int band_id, double xl, double xr, int tag = 0);
+
+  // 净电荷 Q=0 的悬浮等势金属池（如 Dummy Metal Fill）
+  int add_floating_conductor(std::string name = "");
+  void add_floating_box(int float_id, double xl, double zl, double xr, double zr, int tag = 0);
+  void add_floating_box_on_band(int float_id, int band_id, double xl, double xr, int tag = 0);
 
   Scene2D build() const &;
   Scene2D build() &&;
@@ -66,13 +92,6 @@ class SceneBuilder2D {
 
 /**
  * 三维静电场场景纯几何构建器（零行业格式耦合，负责外部几何原语到规范化 Scene3D 的无损转换与消毒）
- *
- * 核心能力：
- *   1. 长度单位入口统一归一化 (如 nm 传 1e-3, DBU=2000 传 1/2000.0 -> 内部统一为 um)
- *   2. 平面介质按厚度叠层与相邻同 er 层自动融合 + 可复用高度带 (ElevationBand) 注册
- *   3. 曼哈顿单线段、多拐点折线路径（自动消去 90° 拐角重叠，支持逐段独立子块 tag）
- *   4. 二维正交多边形（L/T/U 型引脚或铜皮）扫描线无重叠矩形剖分并沿 Z 轴拉伸
- *   5. 规则柱体/通孔阵列生成 + 0V 接地屏蔽池 + 零拷贝 std::move 构建导出
  */
 class SceneBuilder3D {
  public:
@@ -82,17 +101,34 @@ class SceneBuilder3D {
   void set_base_z(double z_base);
   double current_top_z() const noexcept { return _cur_z_um / _unit_to_um; }
 
+  void set_background_er(double er);
+  void set_boundary(const DomainBoundary3D& boundary);
+
   void reserve_conductors(std::size_t n) { _scene.conductors.reserve(n); }
   void reserve_ground_shields(std::size_t n) { _scene.ground_shields.reserve(n); }
+  void reserve_floating_conductors(std::size_t n) { _scene.floating_conductors.reserve(n); }
+  void reserve_dielectric_regions(std::size_t n) { _scene.dielectric_regions.reserve(n); }
 
-  // --- 1. 层状介质构建与高度槽位注册 ---
+  // --- 1. 层状与局部覆盖异质介质构建 + 高度槽位注册 ---
   ElevationBand stack_dielectric(double thickness, double er);
   void add_dielectric_layer(double z0, double z1, double er);
+
+  void add_dielectric_region(const Box3D& box, double er, int priority = 0);
+  void add_dielectric_region(double xl,
+                             double yl,
+                             double zl,
+                             double xr,
+                             double yr,
+                             double zr,
+                             double er,
+                             int priority = 0);
+  void add_dielectric_region_on_band(
+      int band_id, double xl, double yl, double xr, double yr, double er, int priority = 0);
 
   int define_elevation_band(double z0, double z1);
   ElevationBand elevation_band(int band_id) const;
 
-  // --- 2. 信号电极与基础长方体添加 ---
+  // --- 2. 信号电极与基础长方体 / 梯形棱柱添加 ---
   int add_conductor(std::string name = "");
   void reserve_conductor_blocks(int cond_id, std::size_t n_blocks);
 
@@ -108,12 +144,37 @@ class SceneBuilder3D {
   void add_box_on_band(
       int cond_id, int band_id, double xl, double yl, double xr, double yr, int tag = 0);
 
-  // --- 3. 0V 接地屏蔽几何池 (如电源地网格、金属屏蔽罩，不占电容矩阵信号列) ---
+  // 梯形横截面曼哈顿线段等面积分层剖分（支持铜大马士革沟槽倾角 side_tangent）
+  void add_trapezoid_segment(int cond_id,
+                             Point2D p0,
+                             Point2D p1,
+                             double mid_width,
+                             double z0,
+                             double z1,
+                             double side_tangent,
+                             int num_slices = 3,
+                             WireEndCap cap = WireEndCap::HalfWidth,
+                             int tag = 0);
+
+  // --- 3. 0V 接地屏蔽几何池 & Q=0 悬浮金属池 ---
   void add_ground_box(const Box3D& box);
   void add_ground_box(
       double xl, double yl, double zl, double xr, double yr, double zr, int tag = 0);
   void add_ground_box_on_band(
       int band_id, double xl, double yl, double xr, double yr, int tag = 0);
+
+  int add_floating_conductor(std::string name = "");
+  void add_floating_box(int float_id, const Box3D& box);
+  void add_floating_box(int float_id,
+                        double xl,
+                        double yl,
+                        double zl,
+                        double xr,
+                        double yr,
+                        double zr,
+                        int tag = 0);
+  void add_floating_box_on_band(
+      int float_id, int band_id, double xl, double yl, double xr, double yr, int tag = 0);
 
   // --- 4. 曼哈顿中心线走线与多拐点折线（自动消除拐角几何重叠，支持逐段子节点 tag） ---
   void add_manhattan_segment(int cond_id,
@@ -196,6 +257,7 @@ class SceneBuilder3D {
  private:
   ElevationBand band_um_checked(int band_id) const;
   Conductor3D& conductor_checked(int cond_id);
+  Conductor3D& floating_conductor_checked(int float_id);
   static void sanitize_scene(Scene3D& s);
 
   double _unit_to_um = 1.0;

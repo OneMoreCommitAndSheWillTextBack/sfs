@@ -29,6 +29,7 @@ if(SFS_ENABLE_HYPRE)
 endif()
 
 add_library(sfs STATIC
+  src/sfs/core/Status.cpp
   src/sfs/core/Scene.cpp
   src/sfs/core/SceneBuilder.cpp
   src/sfs/internal/FlatBvh3D.cpp
