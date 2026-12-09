@@ -6,6 +6,11 @@
 !/CMakeLists.txt
 !/README.md
 
+# 放行文档目录与 Markdown 文档
+!/doc/
+!/doc/**/
+!/doc/**/*.md
+
 # 放行头文件与源码目录层级遍历
 !/include/
 !/include/**/
