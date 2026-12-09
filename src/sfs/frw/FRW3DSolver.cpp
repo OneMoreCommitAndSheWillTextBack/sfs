@@ -4,8 +4,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <optional>
-#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -41,14 +39,30 @@ Point3D reflect_across_normal_plane(Point3D center, Point3D p_out, AxisDir norma
 }
 
 struct WalkHit {
-  int cid = -1;  // >= 0: 信号导体编号; -1: 0V 接地衬底 / ground_shields / Halo 截断 / 远场逃逸
-  int tag = 0;   // 命中子块的 Box3D::tag (底面衬底与远场为 0)
+  int cid = -1;
+  int tag = 0;
+  CouplingSink sink = CouplingSink::FarFieldOrHalo;
+  bool truncated = false;
 };
+
+WalkHit make_obstacle_hit(const CubeQueryResult& obs) noexcept {
+  if (obs.hit_ground) {
+    if (obs.hit_ground_shield) {
+      return {-1, obs.nearest_tag, CouplingSink::GroundShield, false};
+    }
+    return {-1, 0, CouplingSink::BoundaryGround, false};
+  }
+  if (obs.nearest_cond_id >= 0) {
+    return {obs.nearest_cond_id, obs.nearest_tag, CouplingSink::SignalConductor, false};
+  }
+  return {-1, 0, CouplingSink::FarFieldOrHalo, false};
+}
 
 struct TagKey {
   int src_tag = 0;
   int dst_cond = -1;
   int dst_tag = 0;
+  CouplingSink sink = CouplingSink::SignalConductor;
 
   bool operator==(const TagKey&) const = default;
 };
@@ -60,6 +74,7 @@ struct TagKeyHash {
          0x9E3779B97F4A7C15ULL;
     h ^= static_cast<std::size_t>(static_cast<std::uint32_t>(k.dst_tag)) *
          0xBF58476D1CE4E5B9ULL;
+    h ^= static_cast<std::size_t>(k.sink) * 0x94D049BB133111EBULL;
     return h ^ (h >> 29);
   }
 };
@@ -73,20 +88,40 @@ constexpr int kSparseCondThreshold = 512;
 
 }  // namespace
 
-FRW3DSolver::FRW3DSolver(const FRWConfig& config) : _config(config) {}
+FRW3DSolver::FRW3DSolver(const FRWSolveConfig& solve_config,
+                         const FRWCompileConfig& compile_config)
+    : _solve_config(solve_config), _compile_config(compile_config) {
+  _solve_config.validate();
+  _compile_config.validate();
+}
+
+FRW3DSolver::FRW3DSolver(const ParamTable& solve_table) {
+  _solve_config.set_config(solve_table);
+}
+
+void FRW3DSolver::set_config(const FRWSolveConfig& config) {
+  config.validate();
+  _solve_config = config;
+}
+
+void FRW3DSolver::set_compile_config(const FRWCompileConfig& compile_config) {
+  compile_config.validate();
+  _compile_config = compile_config;
+}
 
 void FRW3DSolver::set_scene(const Scene3D& scene) {
-  _bound_scene.emplace(scene, _config);
+  _bound_scene.emplace(scene, _compile_config);
 }
 
 void FRW3DSolver::set_scene(Scene3D&& scene) {
-  _bound_scene.emplace(std::move(scene), _config);
+  _bound_scene.emplace(std::move(scene), _compile_config);
 }
 
 SolveResult FRW3DSolver::solve_bound(int master_id) const {
   if (!has_bound_scene()) {
-    throw std::logic_error(
-        "sfs::frw::FRW3DSolver::solve_bound(): no scene bound via set_scene()");
+    throw_status_error(Status::error(
+        ErrorCode::UninitializedState,
+        "sfs::frw::FRW3DSolver::solve_bound(): no scene bound via set_scene()"));
   }
   return solve(*_bound_scene, master_id);
 }
@@ -94,8 +129,8 @@ SolveResult FRW3DSolver::solve_bound(int master_id) const {
 SolveResult FRW3DSolver::solve(const Scene3D& scene, int master_id) const {
   using Clock = std::chrono::steady_clock;
   const auto t0 = Clock::now();
-  CompiledScene3D compiled(scene, _config);
-  SolveResult res = solve(compiled, master_id);
+  CompiledScene3D compiled(scene, _compile_config);
+  SolveResult res = solve(compiled, master_id, _solve_config);
   const double end_to_end_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
   res.stats.setup_ms += compiled.setup_ms();
   res.stats.total_ms = end_to_end_ms;
@@ -103,17 +138,37 @@ SolveResult FRW3DSolver::solve(const Scene3D& scene, int master_id) const {
 }
 
 SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) const {
+  return solve(compiled, master_id, _solve_config);
+}
+
+SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled,
+                               int master_id,
+                               const ParamTable& override_table) const {
+  FRWSolveConfig custom_cfg = _solve_config;
+  custom_cfg.set_config(override_table);
+  return solve(compiled, master_id, custom_cfg);
+}
+
+SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled,
+                               int master_id,
+                               const FRWSolveConfig& cfg) const {
   using Clock = std::chrono::steady_clock;
   const auto t_start = Clock::now();
 
   if (!compiled._impl) {
-    throw std::invalid_argument("sfs::frw::FRW3DSolver::solve(): empty CompiledScene3D");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::frw::FRW3DSolver::solve(): empty CompiledScene3D"));
   }
+  cfg.validate();
+
   const auto& impl = *compiled._impl;
   const Scene3D& scene = impl.scene;
   const int n_cond = static_cast<int>(scene.conductors.size());
   if (master_id < 0 || master_id >= n_cond) {
-    throw std::out_of_range("sfs::frw::FRW3DSolver::solve(): master_id out of range");
+    throw_status_error(Status::error(
+        ErrorCode::IndexOutOfRange,
+        "sfs::frw::FRW3DSolver::solve(): master_id out of range"));
   }
 
   const SpatialIndex3D& spatial_idx = impl.spatial_idx;
@@ -121,28 +176,15 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
 
   // Step 1: 利用已编译的 SpatialIndex3D 局部 AABB 查询微秒级构建外包高斯面（零全表扫描）
   GaussianSurface3D gauss_surf(
-      scene, master_id, impl.ground_bottom, _config.default_inflate, &spatial_idx);
+      scene, master_id, impl.ground_bottom, cfg.default_inflate, &spatial_idx);
 
-  const bool use_layered =
-      _config.enable_layered_diel && spatial_idx.has_dielectric_interfaces();
-  std::optional<LayeredGreenTableSet> fallback_layered;
-  const LayeredGreenTableSet* layered_ptr = nullptr;
-  int active_z_slots = impl.diel_z_slots;
+  // 直接使用 CompiledScene3D 已编译好的双层格林表，零运行期临时建表
+  const bool use_layered = impl.has_layered_tables;
+  const LayeredGreenTableSet* layered_ptr = use_layered ? &(*impl.layered_tables) : nullptr;
+  const int active_z_slots = impl.compile_cfg.diel_z_slots;
 
-  if (use_layered) {
-    if (impl.has_layered_tables && impl.diel_z_slots == _config.diel_z_slots &&
-        impl.unit_cube_panels == _config.unit_cube_panels) {
-      layered_ptr = &(*impl.layered_tables);
-    } else {
-      active_z_slots = _config.diel_z_slots;
-      fallback_layered.emplace(
-          spatial_idx.dielectric_pairs(), active_z_slots, impl.unit_cube_panels);
-      layered_ptr = &(*fallback_layered);
-    }
-  }
-
-  // 可选局部电屏蔽 Halo 逃逸框（_config.halo_margin > 0 时启用）
-  const bool use_halo = (_config.halo_margin > 0.0);
+  // 可选局部电屏蔽 Halo 逃逸框（cfg.halo_margin > 0 时启用）
+  const bool use_halo = (cfg.halo_margin > 0.0);
   Box3D halo_box{};
   if (use_halo) {
     const auto& m_blks = scene.conductors[static_cast<std::size_t>(master_id)].blocks;
@@ -155,7 +197,7 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
       mb.yr = std::max(mb.yr, m_blks[k].yr);
       mb.zr = std::max(mb.zr, m_blks[k].zr);
     }
-    const double hm = std::max(_config.halo_margin, 2.5 * _config.default_inflate);
+    const double hm = std::max(cfg.halo_margin, 2.5 * cfg.default_inflate);
     halo_box = Box3D(
         mb.xl - hm,
         mb.yl - hm,
@@ -167,12 +209,12 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
 
   const double flux_F = gauss_surf.total_flux_factor();
   const double k_unit_homo = gtable.k_unit();
-  const bool track_tags = _config.enable_tag_attribution;
+  const bool track_tags = cfg.report_subnode_couplings;
   const bool use_sparse_acc = (n_cond > kSparseCondThreshold);
 
   const auto t_setup = Clock::now();
 
-  // Step 2: 单条后续吸收马尔可夫链游走函数
+  // Step 2: 单条后续吸收马尔可夫链游走函数（吸收判定基于未缩格的真实障碍物距离 raw_obstacle）
   auto outside_halo = [&](Point3D pt) noexcept -> bool {
     return use_halo &&
            (pt.x < halo_box.xl || pt.x > halo_box.xr || pt.y < halo_box.yl || pt.y > halo_box.yr ||
@@ -181,34 +223,34 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
 
   auto trace_markov_walk = [&](Point3D cur, Rng& rng) -> WalkHit {
     if (!use_layered) {
-      for (int step = 0; step < _config.max_hops_per_walk; ++step) {
+      for (int step = 0; step < cfg.max_hops_per_walk; ++step) {
         if (outside_halo(cur)) {
-          return {-1, 0};
+          return {-1, 0, CouplingSink::FarFieldOrHalo, false};
         }
         const CubeQueryResult q = spatial_idx.query_max_empty_cube(cur);
         if (q.escaped) {
-          return {-1, 0};
+          return {-1, 0, CouplingSink::FarFieldOrHalo, false};
         }
-        if (q.half_side <= _config.absorb_eps) {
-          return {q.hit_ground ? -1 : q.nearest_cond_id, q.nearest_tag};
+        if (q.half_side <= cfg.absorb_eps) {
+          return make_obstacle_hit(q);
         }
         cur = gtable.sample_surface_hop(cur, 2.0 * q.half_side, rng);
       }
-      return {-1, 0};
+      return {-1, 0, CouplingSink::FarFieldOrHalo, true};
     }
 
-    for (int step = 0; step < _config.max_hops_per_walk; ++step) {
+    for (int step = 0; step < cfg.max_hops_per_walk; ++step) {
       if (outside_halo(cur)) {
-        return {-1, 0};
+        return {-1, 0, CouplingSink::FarFieldOrHalo, false};
       }
       const TransitionCubeQuery tq = spatial_idx.query_transition_cube(cur, active_z_slots);
-      if (tq.base.escaped) {
-        return {-1, 0};
+      if (tq.raw_obstacle.escaped) {
+        return {-1, 0, CouplingSink::FarFieldOrHalo, false};
       }
-      if (tq.base.half_side <= _config.absorb_eps) {
-        return {tq.base.hit_ground ? -1 : tq.base.nearest_cond_id, tq.base.nearest_tag};
+      if (tq.raw_obstacle.half_side <= cfg.absorb_eps) {
+        return make_obstacle_hit(tq.raw_obstacle);
       }
-      const double side_len = 2.0 * tq.base.half_side;
+      const double side_len = 2.0 * std::max(tq.base.half_side, 1e-12);
       if (!tq.is_layered) {
         cur = gtable.sample_surface_hop(cur, side_len, rng);
       } else {
@@ -218,16 +260,11 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
         cur = layered_ptr->table(tq.pair_id, slot).sample_surface_hop(cur, side_len, rng);
       }
     }
-    return {-1, 0};
+    return {-1, 0, CouplingSink::FarFieldOrHalo, true};
   };
 
-  // Step 3: OpenMP 无锁确定性线程槽批量采样（零互斥锁竞争，相同线程配置下 100% 逐比特可复现！）
-  const int max_threads =
-#ifdef _OPENMP
-      std::max(1, omp_get_max_threads());
-#else
-      1;
-#endif
+  // Step 3: OpenMP 无锁确定性分线程槽批量采样（默认 num_threads = 1 原地零开销串行，绝不抢占宿主线程）
+  const int max_threads = cfg.exec.resolve_threads();
 
   std::vector<double> sum(use_sparse_acc ? 0 : static_cast<std::size_t>(n_cond), 0.0);
   std::vector<double> sum_sq(use_sparse_acc ? 0 : static_cast<std::size_t>(n_cond), 0.0);
@@ -236,13 +273,15 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
     global_sparse_acc.reserve(128);
   }
   std::unordered_map<TagKey, StatAcc, TagKeyHash> global_tag_acc;
+  std::size_t total_truncated = 0;
 
-  // 预分配每线程持久化累加槽，跨 Batch 复用，零 Batch 内堆分配与零 critical 锁等待
   std::vector<std::vector<double>> thread_sums(static_cast<std::size_t>(max_threads));
   std::vector<std::vector<double>> thread_sum_sqs(static_cast<std::size_t>(max_threads));
   std::vector<std::unordered_map<int, StatAcc>> thread_sparse(static_cast<std::size_t>(max_threads));
   std::vector<std::unordered_map<TagKey, StatAcc, TagKeyHash>> thread_tags(
       static_cast<std::size_t>(max_threads));
+  std::vector<std::size_t> thread_truncated(static_cast<std::size_t>(max_threads), 0);
+
   for (int t = 0; t < max_threads; ++t) {
     const auto tz = static_cast<std::size_t>(t);
     if (use_sparse_acc) {
@@ -255,9 +294,10 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
 
   std::size_t total_samples = 0;
   std::size_t num_batches = 0;
+  bool achieved_target = false;
 
-  const std::size_t max_samples = std::max<std::size_t>(1, _config.max_walks);
-  const std::size_t batch_sz = std::max<std::size_t>(64, _config.batch_size);
+  const std::size_t max_samples = std::max<std::size_t>(1, cfg.max_walks);
+  const std::size_t batch_sz = std::max<std::size_t>(64, cfg.batch_size);
 
   while (total_samples < max_samples) {
     const std::size_t cur_batch = std::min(batch_sz, max_samples - total_samples);
@@ -271,16 +311,17 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
         std::fill(thread_sums[tz].begin(), thread_sums[tz].end(), 0.0);
         std::fill(thread_sum_sqs[tz].begin(), thread_sum_sqs[tz].end(), 0.0);
       }
+      thread_truncated[tz] = 0;
       if (track_tags) {
         thread_tags[tz].clear();
       }
     }
 
-    #pragma omp parallel num_threads(max_threads)
+    #pragma omp parallel if(max_threads > 1) num_threads(max_threads)
     {
       const int tid =
 #ifdef _OPENMP
-          omp_get_thread_num();
+          (max_threads > 1) ? omp_get_thread_num() : 0;
 #else
           0;
 #endif
@@ -289,6 +330,7 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
       auto& local_sum_sq = thread_sum_sqs[tz];
       auto& local_sparse_acc = thread_sparse[tz];
       auto& local_tag_acc = thread_tags[tz];
+      std::size_t local_trunc = 0;
 
       auto add_cond_sample = [&](int cid, double val, double val_sq) {
         if (use_sparse_acc) {
@@ -303,12 +345,16 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
 
       #pragma omp for schedule(static)
       for (std::size_t i = 0; i < cur_batch; ++i) {
-        Rng rng(_config.seed, static_cast<std::uint64_t>(base_sid + i));
+        Rng rng(cfg.seed, static_cast<std::uint64_t>(base_sid + i));
 
         const GaussSample3D pt0 = gauss_surf.sample_point(rng);
-        const TransitionCubeQuery tq1 =
-            use_layered ? spatial_idx.query_transition_cube(pt0.pos, active_z_slots)
-                        : TransitionCubeQuery{spatial_idx.query_max_empty_cube(pt0.pos), false};
+        TransitionCubeQuery tq1{};
+        if (use_layered) {
+          tq1 = spatial_idx.query_transition_cube(pt0.pos, active_z_slots);
+        } else {
+          tq1.raw_obstacle = spatial_idx.query_max_empty_cube(pt0.pos);
+          tq1.base = tq1.raw_obstacle;
+        }
         const double L1 = 2.0 * tq1.base.half_side;
         if (!(L1 > 0.0)) continue;
 
@@ -331,7 +377,7 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
           first_layered_tbl = pick_hi ? &tbl_hi : &tbl_lo;
         }
 
-        if (_config.use_antithetic) {
+        if (cfg.use_antithetic) {
           Point3D r1_neg{};
           Point3D r1_pos{};
 
@@ -351,6 +397,8 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
 
           const WalkHit hit_neg = trace_markov_walk(r1_neg, rng);
           const WalkHit hit_pos = trace_markov_walk(r1_pos, rng);
+          if (hit_neg.truncated) ++local_trunc;
+          if (hit_pos.truncated) ++local_trunc;
 
           const double half_w = 0.5 * w_mag;
           const double half_w_sq = half_w * half_w;
@@ -363,12 +411,14 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
             }
           }
 
-          if (track_tags && !(hit_pos.cid == hit_neg.cid && hit_pos.tag == hit_neg.tag)) {
-            auto& acc_pos = local_tag_acc[{pt0.src_tag, hit_pos.cid, hit_pos.tag}];
+          if (track_tags &&
+              !(hit_pos.cid == hit_neg.cid && hit_pos.tag == hit_neg.tag &&
+                hit_pos.sink == hit_neg.sink)) {
+            auto& acc_pos = local_tag_acc[{pt0.src_tag, hit_pos.cid, hit_pos.tag, hit_pos.sink}];
             acc_pos.sum += half_w;
             acc_pos.sum_sq += half_w_sq;
 
-            auto& acc_neg = local_tag_acc[{pt0.src_tag, hit_neg.cid, hit_neg.tag}];
+            auto& acc_neg = local_tag_acc[{pt0.src_tag, hit_neg.cid, hit_neg.tag, hit_neg.sink}];
             acc_neg.sum -= half_w;
             acc_neg.sum_sq += half_w_sq;
           }
@@ -379,23 +429,27 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
                   ? gtable.sample_first_hop(pt0.pos, L1, pt0.normal_dir, pos_half, rng)
                   : first_layered_tbl->sample_first_hop(pt0.pos, L1, pt0.normal_dir, pos_half, rng);
           const WalkHit hit = trace_markov_walk(r1, rng);
+          if (hit.truncated) ++local_trunc;
+
           const double val = pos_half ? (+w_mag) : (-w_mag);
           if (hit.cid >= 0) {
             add_cond_sample(hit.cid, val, val * val);
           }
           if (track_tags) {
-            auto& acc = local_tag_acc[{pt0.src_tag, hit.cid, hit.tag}];
+            auto& acc = local_tag_acc[{pt0.src_tag, hit.cid, hit.tag, hit.sink}];
             acc.sum += val;
             acc.sum_sq += val * val;
           }
         }
       }
+      thread_truncated[tz] = local_trunc;
     }
 
-    // 按固定线程编号 0 .. max_threads - 1 顺序归约，彻底消除浮点乱序抖动与互斥锁开销
+    // 按固定线程编号 0 .. max_threads - 1 顺序归约，消除浮点乱序抖动与互斥锁开销
     std::vector<std::pair<int, StatAcc>> sorted_sparse;
     for (int t = 0; t < max_threads; ++t) {
       const auto tz = static_cast<std::size_t>(t);
+      total_truncated += thread_truncated[tz];
       if (use_sparse_acc) {
         if (!thread_sparse[tz].empty()) {
           sorted_sparse.assign(thread_sparse[tz].begin(), thread_sparse[tz].end());
@@ -427,8 +481,8 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
     total_samples += cur_batch;
     ++num_batches;
 
-    if (total_samples >= std::max<std::size_t>(2, _config.min_walks) &&
-        _config.target_rel_error > 0.0) {
+    if (total_samples >= std::max<std::size_t>(2, cfg.min_walks) &&
+        (cfg.target_rel_error > 0.0 || cfg.target_coupling_rel_error > 0.0)) {
       const double n_d = static_cast<double>(total_samples);
       double master_s = 0.0;
       double master_sq = 0.0;
@@ -445,13 +499,52 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
       const double mean_cmm = master_s / n_d;
       const double var_cmm = (master_sq / n_d - mean_cmm * mean_cmm) / (n_d - 1.0);
       const double std_err_cmm = std::sqrt(std::max(0.0, var_cmm));
-      if (mean_cmm > 0.0 && std_err_cmm <= _config.target_rel_error * mean_cmm) {
+
+      bool ok = (mean_cmm > 0.0);
+      if (ok && cfg.target_rel_error > 0.0) {
+        ok = (std_err_cmm <= cfg.target_rel_error * mean_cmm);
+      }
+      if (ok && cfg.target_coupling_rel_error > 0.0) {
+        const double min_sig = cfg.coupling_min_ratio * mean_cmm;
+        if (use_sparse_acc) {
+          for (const auto& [cid, acc] : global_sparse_acc) {
+            if (cid == master_id) continue;
+            const double mean_j = acc.sum / n_d;
+            const double abs_j = std::abs(mean_j);
+            if (abs_j >= min_sig) {
+              const double var_j = (acc.sum_sq / n_d - mean_j * mean_j) / (n_d - 1.0);
+              const double se_j = std::sqrt(std::max(0.0, var_j));
+              if (se_j > cfg.target_coupling_rel_error * abs_j) {
+                ok = false;
+                break;
+              }
+            }
+          }
+        } else {
+          for (int j = 0; j < n_cond; ++j) {
+            if (j == master_id) continue;
+            const double mean_j = sum[static_cast<std::size_t>(j)] / n_d;
+            const double abs_j = std::abs(mean_j);
+            if (abs_j >= min_sig) {
+              const double var_j =
+                  (sum_sq[static_cast<std::size_t>(j)] / n_d - mean_j * mean_j) / (n_d - 1.0);
+              const double se_j = std::sqrt(std::max(0.0, var_j));
+              if (se_j > cfg.target_coupling_rel_error * abs_j) {
+                ok = false;
+                break;
+              }
+            }
+          }
+        }
+      }
+      if (ok) {
+        achieved_target = true;
         break;
       }
     }
   }
 
-  // Step 4: 汇总电容估计值、1-sigma 标准误、子块稀疏耦合表与运行统计
+  // Step 4: 汇总电容估计值、1-sigma 标准误、子节点稀疏耦合表与运行诊断统计
   SolveResult res;
   res.master_id = master_id;
   res.capacitances.assign(static_cast<std::size_t>(n_cond), 0.0);
@@ -469,11 +562,12 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
     }
   } else {
     for (int j = 0; j < n_cond; ++j) {
-      const double mean = sum[static_cast<std::size_t>(j)] / n_d;
-      res.capacitances[static_cast<std::size_t>(j)] = mean;
+      const auto jz = static_cast<std::size_t>(j);
+      const double mean = sum[jz] / n_d;
+      res.capacitances[jz] = mean;
       if (total_samples > 1) {
-        const double var = (sum_sq[static_cast<std::size_t>(j)] / n_d - mean * mean) / (n_d - 1.0);
-        res.std_errors[static_cast<std::size_t>(j)] = std::sqrt(std::max(0.0, var));
+        const double var = (sum_sq[jz] / n_d - mean * mean) / (n_d - 1.0);
+        res.std_errors[jz] = std::sqrt(std::max(0.0, var));
       }
     }
   }
@@ -487,23 +581,38 @@ SolveResult FRW3DSolver::solve(const CompiledScene3D& compiled, int master_id) c
         const double var = (acc.sum_sq / n_d - mean * mean) / (n_d - 1.0);
         se = std::sqrt(std::max(0.0, var));
       }
-      res.tag_couplings.push_back({k.src_tag, k.dst_cond, k.dst_tag, mean, se});
+      res.tag_couplings.push_back({k.src_tag, k.dst_cond, k.dst_tag, mean, se, k.sink});
     }
     std::sort(res.tag_couplings.begin(),
               res.tag_couplings.end(),
               [](const TagCoupling& a, const TagCoupling& b) {
                 if (a.src_tag != b.src_tag) return a.src_tag < b.src_tag;
                 if (a.dst_cond != b.dst_cond) return a.dst_cond < b.dst_cond;
-                return a.dst_tag < b.dst_tag;
+                if (a.dst_tag != b.dst_tag) return a.dst_tag < b.dst_tag;
+                return static_cast<int>(a.sink) < static_cast<int>(b.sink);
               });
   }
 
   const auto t_end = Clock::now();
+  const double cmm = res.capacitances[static_cast<std::size_t>(master_id)];
+  const double se_cmm = res.std_errors[static_cast<std::size_t>(master_id)];
+
   res.stats.setup_ms = std::chrono::duration<double, std::milli>(t_setup - t_start).count();
   res.stats.solve_ms = std::chrono::duration<double, std::milli>(t_end - t_setup).count();
   res.stats.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
-  res.stats.num_walks = _config.use_antithetic ? (2 * total_samples) : total_samples;
+  res.stats.num_walks = cfg.use_antithetic ? (2 * total_samples) : total_samples;
   res.stats.iterations = num_batches;
+  res.stats.achieved_error = (cmm > 0.0) ? (se_cmm / cmm) : 0.0;
+  res.stats.truncated_walks = total_truncated;
+  if (total_truncated > 0) {
+    res.stats.warning_flags |= SolveWarning::kWalkHopsTruncated;
+  }
+  if ((cfg.target_rel_error > 0.0 || cfg.target_coupling_rel_error > 0.0) && !achieved_target) {
+    res.stats.converged = false;
+    res.stats.warning_flags |= SolveWarning::kMaxWalksReached;
+  } else {
+    res.stats.converged = true;
+  }
   return res;
 }
 
@@ -512,7 +621,7 @@ std::vector<SolveResult> FRW3DSolver::solve_all(const CompiledScene3D& compiled,
   const int n_cond = static_cast<int>(compiled.num_conductors());
   std::vector<SolveResult> rows(static_cast<std::size_t>(n_cond));
   for (int m = 0; m < n_cond; ++m) {
-    rows[static_cast<std::size_t>(m)] = solve(compiled, m);
+    rows[static_cast<std::size_t>(m)] = solve(compiled, m, _solve_config);
   }
 
   if (symmetrize && n_cond > 1) {

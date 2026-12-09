@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sfs/core/Boundary.hpp"
+#include "sfs/core/Config.hpp"
 #include "sfs/core/ISolver.hpp"
 #include "sfs/core/Result.hpp"
 #include "sfs/core/Scene.hpp"

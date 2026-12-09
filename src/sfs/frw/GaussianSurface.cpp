@@ -10,14 +10,14 @@ namespace sfs::frw {
 
 namespace {
 
-double lookup_eps_at_z_3d(const std::vector<DielectricLayer>& layers, double z) {
+double lookup_eps_at_z_3d(
+    const std::vector<DielectricLayer>& layers, double z, double background_er) {
   for (const DielectricLayer& layer : layers) {
     if (z >= layer.z0 && z <= layer.z1) {
       return EPS0 * layer.er;
     }
   }
   if (!layers.empty()) {
-    // 超出最高介质层顶面时按最高层或空气处理（与 FDM padding_z_top 行为一致：优先匹配最近边界或空气）
     double min_z0 = layers.front().z0;
     double er_bot = layers.front().er;
     for (const DielectricLayer& layer : layers) {
@@ -30,7 +30,7 @@ double lookup_eps_at_z_3d(const std::vector<DielectricLayer>& layers, double z) 
       return EPS0 * er_bot;
     }
   }
-  return EPS0 * 1.0;
+  return EPS0 * background_er;
 }
 
 struct Rect2D {
@@ -244,8 +244,10 @@ GaussianSurface3D::GaussianSurface3D(const Scene3D& scene,
     }
 
     // 底面 (-Z) 与顶面 (+Z)
-    const double eps_bot = lookup_eps_at_z_3d(scene.dielectric_layers, gb.zl + 1e-9);
-    const double eps_top = lookup_eps_at_z_3d(scene.dielectric_layers, gb.zr - 1e-9);
+    const double eps_bot =
+        lookup_eps_at_z_3d(scene.dielectric_layers, gb.zl + 1e-9, scene.background_er);
+    const double eps_top =
+        lookup_eps_at_z_3d(scene.dielectric_layers, gb.zr - 1e-9, scene.background_er);
     emit_clipped_panels(owner, AxisDir::ZN, gb.zl, {gb.xl, gb.xr, gb.yl, gb.yr}, eps_bot);
     emit_clipped_panels(owner, AxisDir::ZP, gb.zr, {gb.xl, gb.xr, gb.yl, gb.yr}, eps_top);
 
@@ -253,7 +255,8 @@ GaussianSurface3D::GaussianSurface3D(const Scene3D& scene,
     for (std::size_t k = 0; k + 1 < z_bands.size(); ++k) {
       const double za = z_bands[k];
       const double zb = z_bands[k + 1];
-      const double eps_mid = lookup_eps_at_z_3d(scene.dielectric_layers, 0.5 * (za + zb));
+      const double eps_mid =
+          lookup_eps_at_z_3d(scene.dielectric_layers, 0.5 * (za + zb), scene.background_er);
 
       emit_clipped_panels(owner, AxisDir::XN, gb.xl, {gb.yl, gb.yr, za, zb}, eps_mid);
       emit_clipped_panels(owner, AxisDir::XP, gb.xr, {gb.yl, gb.yr, za, zb}, eps_mid);

@@ -2,10 +2,10 @@
 
 #include <chrono>
 #include <cmath>
-#include <stdexcept>
 #include <utility>
 
 #include "CompiledScene3DImpl.hpp"
+#include "sfs/core/Status.hpp"
 
 namespace sfs::frw {
 
@@ -24,64 +24,85 @@ namespace {
 
 void check_non_empty(bool has_impl, const char* caller) {
   if (!has_impl) {
-    throw std::logic_error(std::string("sfs::frw::CompiledScene3D::") + caller +
-                           "(): scene has not been initialized via set_scene()");
-  }
-}
-
-void validate_config_params(int unit_cube_panels, int diel_z_slots, double kill_radius_factor) {
-  if (unit_cube_panels < 4 || diel_z_slots < 4) {
-    throw std::invalid_argument(
-        "sfs::frw::CompiledScene3D: unit_cube_panels and diel_z_slots must be >= 4");
-  }
-  if (!(std::isfinite(kill_radius_factor) && kill_radius_factor > 1.0)) {
-    throw std::invalid_argument("sfs::frw::CompiledScene3D: kill_radius_factor must be > 1.0");
+    throw_status_error(Status::error(
+        ErrorCode::UninitializedState,
+        std::string("sfs::frw::CompiledScene3D::") + caller +
+            "(): scene has not been initialized via set_scene()"));
   }
 }
 
 }  // namespace
 
-CompiledScene3D::CompiledScene3D(const Scene3D& scene, const FRWConfig& config) {
+Status CompiledScene3D::check_scene_support(const Scene3D& scene) noexcept {
+  if (Status st = scene.check(); !st.ok()) {
+    return st;
+  }
+  const SceneFeatureFlags unsupported = scene.used_features() & ~kSupportedFeatures;
+  if (unsupported != SceneFeature::kNone) {
+    return Status::error(
+        ErrorCode::UnsupportedFeature,
+        "sfs::frw::CompiledScene3D: scene uses features unsupported by FRW3D (" +
+            format_scene_features(unsupported) + ")");
+  }
+  return Status::success();
+}
+
+CompiledScene3D::CompiledScene3D(const Scene3D& scene, const FRWCompileConfig& config) {
   set_scene(scene, config);
 }
 
-CompiledScene3D::CompiledScene3D(Scene3D&& scene, const FRWConfig& config) {
+CompiledScene3D::CompiledScene3D(Scene3D&& scene, const FRWCompileConfig& config) {
   set_scene(std::move(scene), config);
+}
+
+CompiledScene3D::CompiledScene3D(const Scene3D& scene, const ParamTable& compile_table) {
+  set_scene(scene, compile_table);
+}
+
+CompiledScene3D::CompiledScene3D(Scene3D&& scene, const ParamTable& compile_table) {
+  set_scene(std::move(scene), compile_table);
 }
 
 CompiledScene3D::~CompiledScene3D() = default;
 
-void CompiledScene3D::set_scene(const Scene3D& scene, const FRWConfig& config) {
+void CompiledScene3D::set_scene(const Scene3D& scene, const FRWCompileConfig& config) {
   Scene3D copy = scene;
   set_scene(std::move(copy), config);
 }
 
-void CompiledScene3D::set_scene(Scene3D&& scene, const FRWConfig& config) {
+void CompiledScene3D::set_scene(const Scene3D& scene, const ParamTable& compile_table) {
+  set_scene(scene, ConfigBuilder::frw_compile(compile_table));
+}
+
+void CompiledScene3D::set_scene(Scene3D&& scene, const ParamTable& compile_table) {
+  set_scene(std::move(scene), ConfigBuilder::frw_compile(compile_table));
+}
+
+void CompiledScene3D::set_scene(Scene3D&& scene, const FRWCompileConfig& config) {
   using Clock = std::chrono::steady_clock;
   const auto t0 = Clock::now();
 
-  // 单点边界守门校验：仅在 set_scene 入口执行一次完整校验
-  scene.validate();
-  validate_config_params(config.unit_cube_panels, config.diel_z_slots, config.kill_radius_factor);
+  ensure_ok(check_scene_support(scene));
+  config.validate();
 
   auto ptr = std::make_shared<Impl>();
   ptr->scene = std::move(scene);
-  ptr->unit_cube_panels = config.unit_cube_panels;
-  ptr->diel_z_slots = config.diel_z_slots;
-  ptr->ground_bottom = config.ground_bottom;
-  ptr->enable_layered_diel = config.enable_layered_diel;
-  ptr->kill_radius_factor = config.kill_radius_factor;
+  ptr->compile_cfg = config;
+  ptr->ground_bottom = (ptr->scene.boundary.zl == BoundaryMode::Grounded);
 
   ptr->spatial_idx = SpatialIndex3D(ptr->scene,
-                                    config.ground_bottom,
-                                    config.kill_radius_factor,
+                                    ptr->ground_bottom,
+                                    config.open_kill_radius_factor,
                                     config.octree_max_depth,
                                     config.octree_leaf_max_cands);
 
-  ptr->homo_table = &acquire_homo_green_table(ptr->unit_cube_panels, ptr->custom_homo_table);
+  ptr->homo_table =
+      &acquire_homo_green_table(config.unit_cube_panels, ptr->custom_homo_table);
   if (config.enable_layered_diel && ptr->spatial_idx.has_dielectric_interfaces()) {
-    ptr->layered_tables.emplace(
-        ptr->spatial_idx.dielectric_pairs(), ptr->diel_z_slots, ptr->unit_cube_panels);
+    ptr->layered_tables.emplace(ptr->spatial_idx.dielectric_pairs(),
+                                config.diel_z_slots,
+                                config.unit_cube_panels,
+                                config.exec.resolve_threads());
     ptr->has_layered_tables = true;
   }
 
@@ -94,11 +115,10 @@ CompiledSceneSnapshot3D CompiledScene3D::export_snapshot() const {
 
   CompiledSceneSnapshot3D snap;
   snap.version = kVersion;
-  snap.ground_bottom = _impl->ground_bottom;
-  snap.enable_layered_diel = _impl->enable_layered_diel;
-  snap.unit_cube_panels = _impl->unit_cube_panels;
-  snap.diel_z_slots = _impl->diel_z_slots;
-  snap.kill_radius_factor = _impl->kill_radius_factor;
+  snap.enable_layered_diel = _impl->compile_cfg.enable_layered_diel;
+  snap.unit_cube_panels = _impl->compile_cfg.unit_cube_panels;
+  snap.diel_z_slots = _impl->compile_cfg.diel_z_slots;
+  snap.open_kill_radius_factor = _impl->compile_cfg.open_kill_radius_factor;
   snap.scene = _impl->scene;
 
   const auto& bvh_items = _impl->spatial_idx.bvh().items();
@@ -133,12 +153,18 @@ void CompiledScene3D::restore_snapshot(const CompiledSceneSnapshot3D& snapshot) 
   const auto t0 = Clock::now();
 
   if (snapshot.version != kVersion) {
-    throw std::invalid_argument(
-        "sfs::frw::CompiledScene3D::restore_snapshot(): incompatible snapshot version");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidConfig,
+        "sfs::frw::CompiledScene3D::restore_snapshot(): incompatible snapshot version"));
   }
-  snapshot.scene.validate();
-  validate_config_params(
-      snapshot.unit_cube_panels, snapshot.diel_z_slots, snapshot.kill_radius_factor);
+  ensure_ok(check_scene_support(snapshot.scene));
+
+  FRWCompileConfig restored_cfg;
+  restored_cfg.enable_layered_diel = snapshot.enable_layered_diel;
+  restored_cfg.unit_cube_panels = snapshot.unit_cube_panels;
+  restored_cfg.diel_z_slots = snapshot.diel_z_slots;
+  restored_cfg.open_kill_radius_factor = snapshot.open_kill_radius_factor;
+  restored_cfg.validate();
 
   const int n_cond = static_cast<int>(snapshot.scene.conductors.size());
   const int n_gnd = static_cast<int>(snapshot.scene.ground_shields.size());
@@ -150,17 +176,20 @@ void CompiledScene3D::restore_snapshot(const CompiledSceneSnapshot3D& snapshot) 
       if (rec.cond_id >= n_cond || rec.orig_idx < 0 ||
           static_cast<std::size_t>(rec.orig_idx) >=
               snapshot.scene.conductors[static_cast<std::size_t>(rec.cond_id)].blocks.size()) {
-        throw std::invalid_argument(
-            "sfs::frw::CompiledScene3D::restore_snapshot(): invalid signal box reference");
+        throw_status_error(Status::error(
+            ErrorCode::InvalidGeometry,
+            "sfs::frw::CompiledScene3D::restore_snapshot(): invalid signal box reference"));
       }
     } else if (rec.cond_id == -2) {
       if (rec.orig_idx < 0 || rec.orig_idx >= n_gnd) {
-        throw std::invalid_argument(
-            "sfs::frw::CompiledScene3D::restore_snapshot(): invalid ground_shield box reference");
+        throw_status_error(Status::error(
+            ErrorCode::InvalidGeometry,
+            "sfs::frw::CompiledScene3D::restore_snapshot(): invalid ground_shield box reference"));
       }
     } else {
-      throw std::invalid_argument(
-          "sfs::frw::CompiledScene3D::restore_snapshot(): invalid cond_id in bvh_items");
+      throw_status_error(Status::error(
+          ErrorCode::InvalidGeometry,
+          "sfs::frw::CompiledScene3D::restore_snapshot(): invalid cond_id in bvh_items"));
     }
     items.push_back({rec.box, rec.cond_id, rec.orig_idx});
   }
@@ -189,22 +218,22 @@ void CompiledScene3D::restore_snapshot(const CompiledSceneSnapshot3D& snapshot) 
 
   auto ptr = std::make_shared<Impl>();
   ptr->scene = snapshot.scene;
-  ptr->unit_cube_panels = snapshot.unit_cube_panels;
-  ptr->diel_z_slots = snapshot.diel_z_slots;
-  ptr->ground_bottom = snapshot.ground_bottom;
-  ptr->enable_layered_diel = snapshot.enable_layered_diel;
-  ptr->kill_radius_factor = snapshot.kill_radius_factor;
+  ptr->compile_cfg = restored_cfg;
+  ptr->ground_bottom = (ptr->scene.boundary.zl == BoundaryMode::Grounded);
 
   ptr->spatial_idx.restore_prebuilt(ptr->scene,
-                                    snapshot.ground_bottom,
-                                    snapshot.kill_radius_factor,
+                                    ptr->ground_bottom,
+                                    restored_cfg.open_kill_radius_factor,
                                     std::move(bvh),
                                     std::move(oct));
 
-  ptr->homo_table = &acquire_homo_green_table(ptr->unit_cube_panels, ptr->custom_homo_table);
-  if (snapshot.enable_layered_diel && ptr->spatial_idx.has_dielectric_interfaces()) {
-    ptr->layered_tables.emplace(
-        ptr->spatial_idx.dielectric_pairs(), ptr->diel_z_slots, ptr->unit_cube_panels);
+  ptr->homo_table =
+      &acquire_homo_green_table(restored_cfg.unit_cube_panels, ptr->custom_homo_table);
+  if (restored_cfg.enable_layered_diel && ptr->spatial_idx.has_dielectric_interfaces()) {
+    ptr->layered_tables.emplace(ptr->spatial_idx.dielectric_pairs(),
+                                restored_cfg.diel_z_slots,
+                                restored_cfg.unit_cube_panels,
+                                restored_cfg.exec.resolve_threads());
     ptr->has_layered_tables = true;
   }
 
@@ -215,6 +244,11 @@ void CompiledScene3D::restore_snapshot(const CompiledSceneSnapshot3D& snapshot) 
 const Scene3D& CompiledScene3D::scene() const {
   check_non_empty(static_cast<bool>(_impl), "scene");
   return _impl->scene;
+}
+
+const FRWCompileConfig& CompiledScene3D::compile_config() const {
+  check_non_empty(static_cast<bool>(_impl), "compile_config");
+  return _impl->compile_cfg;
 }
 
 std::size_t CompiledScene3D::num_conductors() const {

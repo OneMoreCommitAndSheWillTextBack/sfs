@@ -22,8 +22,10 @@ void subdivide_interval(double a,
                         std::vector<double>& out_coords);
 
 std::vector<double> build_axis_1d(const std::vector<double>& raw_anchors,
-                                  const FDMConfig& config = FDMConfig{});
+                                  const GridConfig& grid_cfg = GridConfig{});
 
-double lookup_eps_at_z(const std::vector<DielectricLayer>& diel_layers, double z_mid);
+double lookup_eps_at_z(const std::vector<DielectricLayer>& diel_layers,
+                       double z_mid,
+                       double background_er = 1.0);
 
 }  // namespace sfs::fdm

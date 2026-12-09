@@ -3,8 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <stdexcept>
 #include <utility>
+
+#include "sfs/core/Status.hpp"
 
 namespace sfs::frw {
 
@@ -75,7 +76,6 @@ void SpatialIndex3D::init_bounds_and_dielectrics(const Scene3D& scene,
     out_cond_bounds = {};
   }
 
-  // 提取按高度升序排列的相邻异质介质跳变分界面及去重介质对
   if (scene.dielectric_layers.size() > 1) {
     std::vector<DielectricLayer> sorted_layers = scene.dielectric_layers;
     std::sort(sorted_layers.begin(), sorted_layers.end(),
@@ -134,7 +134,6 @@ SpatialIndex3D::SpatialIndex3D(const Scene3D& scene,
 
   _bvh.build(raw_items, /*leaf_max_items=*/6, /*enable_chopping=*/true);
 
-  // 当规模 >= 32 块时启用自适应八叉树叶子候选表；微小型场景 (< 32) 直接走平坦连续数组扫描更快
   if (_bvh.num_items() >= 32) {
     const double raw_sx = std::max(0.5, cond_bounds.xr - cond_bounds.xl);
     const double raw_sy = std::max(0.5, cond_bounds.yr - cond_bounds.yl);
@@ -170,8 +169,9 @@ void SpatialIndex3D::restore_prebuilt(const Scene3D& scene,
   init_bounds_and_dielectrics(scene, kill_radius_factor, cond_bounds, has_boxes);
 
   if (has_boxes && bvh.empty()) {
-    throw std::invalid_argument(
-        "sfs::frw::SpatialIndex3D::restore_prebuilt(): empty BVH for non-empty scene");
+    throw_status_error(Status::error(
+        ErrorCode::InvalidGeometry,
+        "sfs::frw::SpatialIndex3D::restore_prebuilt(): empty BVH for non-empty scene"));
   }
   _bvh = std::move(bvh);
   _octree = std::move(octree);
@@ -201,11 +201,11 @@ CubeQueryResult SpatialIndex3D::query_max_empty_cube(Point3D p, int exclude_cond
   int nearest_cid = -1;
   int nearest_tag = 0;
   bool hit_gnd = false;
+  bool hit_shield = false;
 
   const auto& items = _bvh.items();
 
   if (exclude_cond < 0 && _octree.contains(p.x, p.y, p.z)) {
-    // 前台极速路径 (98%+ 常规跳跃)：无回溯直达自适应八叉树叶子，仅扫描寥寥数个候选盒
     const std::span<const int> cands = _octree.lookup_candidates(p.x, p.y, p.z);
     for (int idx : cands) {
       const internal::IndexedBox3D& it = items[static_cast<std::size_t>(idx)];
@@ -216,15 +216,16 @@ CubeQueryResult SpatialIndex3D::query_max_empty_cube(Point3D p, int exclude_cond
           nearest_cid = it.cond_id;
           nearest_tag = it.box.tag;
           hit_gnd = false;
+          hit_shield = false;
         } else {
           nearest_cid = -1;
           nearest_tag = it.box.tag;
           hit_gnd = true;
+          hit_shield = true;
         }
       }
     }
   } else if (items.size() < 32) {
-    // 微小场景平坦连续扫描
     for (const internal::IndexedBox3D& it : items) {
       if (it.cond_id == exclude_cond) continue;
       const double d = internal::box_signed_linf_dist(p.x, p.y, p.z, it.box);
@@ -234,15 +235,16 @@ CubeQueryResult SpatialIndex3D::query_max_empty_cube(Point3D p, int exclude_cond
           nearest_cid = it.cond_id;
           nearest_tag = it.box.tag;
           hit_gnd = false;
+          hit_shield = false;
         } else {
           nearest_cid = -1;
           nearest_tag = it.box.tag;
           hit_gnd = true;
+          hit_shield = true;
         }
       }
     }
   } else {
-    // 后台兜底路径 (高空越出八叉树根盒 或 exclude_cond >= 0)：走静态 BVH 分支限界 O(log N) 查询
     const double init_ub =
         _ground_bottom ? ((p.z - _ground_z) + 1e-9) : std::numeric_limits<double>::infinity();
     const internal::NearestBoxHit3D hit =
@@ -253,10 +255,12 @@ CubeQueryResult SpatialIndex3D::query_max_empty_cube(Point3D p, int exclude_cond
         nearest_cid = hit.cond_id;
         nearest_tag = hit.tag;
         hit_gnd = false;
+        hit_shield = false;
       } else {
         nearest_cid = -1;
         nearest_tag = hit.tag;
         hit_gnd = true;
+        hit_shield = true;
       }
     }
   }
@@ -268,6 +272,7 @@ CubeQueryResult SpatialIndex3D::query_max_empty_cube(Point3D p, int exclude_cond
       nearest_cid = -1;
       nearest_tag = 0;
       hit_gnd = true;
+      hit_shield = false;
     }
   }
 
@@ -275,6 +280,7 @@ CubeQueryResult SpatialIndex3D::query_max_empty_cube(Point3D p, int exclude_cond
   res.nearest_cond_id = nearest_cid;
   res.nearest_tag = nearest_tag;
   res.hit_ground = hit_gnd;
+  res.hit_ground_shield = hit_shield;
   return res;
 }
 
@@ -282,7 +288,8 @@ TransitionCubeQuery SpatialIndex3D::query_transition_cube(Point3D p,
                                                           int diel_z_slots,
                                                           int exclude_cond) const {
   TransitionCubeQuery out;
-  out.base = query_max_empty_cube(p, exclude_cond);
+  out.raw_obstacle = query_max_empty_cube(p, exclude_cond);
+  out.base = out.raw_obstacle;
   if (out.base.escaped || out.base.half_side <= 0.0 || _interfaces.empty()) {
     return out;
   }
@@ -290,7 +297,6 @@ TransitionCubeQuery SpatialIndex3D::query_transition_cube(Point3D p,
   const int nz = std::max(4, diel_z_slots);
   const double inv_nz = 1.0 / static_cast<double>(nz);
 
-  // 一维二分查找离 p.z 最近的第 1 道界面 idx1 (距离 d1) 与第 2 道界面距离 d2：O(log N_layers)
   const auto it_hi = std::lower_bound(
       _interfaces.begin(),
       _interfaces.end(),
@@ -324,6 +330,7 @@ TransitionCubeQuery SpatialIndex3D::query_transition_cube(Point3D p,
     out.base.nearest_cond_id = -1;
     out.base.nearest_tag = 0;
     out.base.hit_ground = false;
+    out.base.hit_ground_shield = false;
   }
 
   if (d1 >= r) {
@@ -339,6 +346,7 @@ TransitionCubeQuery SpatialIndex3D::query_transition_cube(Point3D p,
     out.base.nearest_cond_id = -1;
     out.base.nearest_tag = 0;
     out.base.hit_ground = false;
+    out.base.hit_ground_shield = false;
     out.is_layered = false;
     return out;
   }
@@ -382,6 +390,7 @@ TransitionCubeQuery SpatialIndex3D::query_transition_cube(Point3D p,
     out.base.nearest_cond_id = -1;
     out.base.nearest_tag = 0;
     out.base.hit_ground = false;
+    out.base.hit_ground_shield = false;
   }
   out.is_layered = true;
   out.pair_id = iface.pair_id;

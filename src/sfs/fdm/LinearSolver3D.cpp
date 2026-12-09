@@ -3,7 +3,9 @@
 #include <Eigen/IterativeLinearSolvers>
 #include <Eigen/Sparse>
 #include <Eigen/SparseCholesky>
-#include <stdexcept>
+#include <cmath>
+
+#include "sfs/core/Status.hpp"
 
 #if defined(SFS_HAS_HYPRE) && SFS_HAS_HYPRE
 #include <mpi.h>
@@ -95,12 +97,13 @@ HYPRE_Int HYPRE_ParCSRPCGSetPrecond(HYPRE_Solver,
 HYPRE_Int HYPRE_ParCSRPCGSetup(HYPRE_Solver, HYPRE_ParCSRMatrix, HYPRE_ParVector, HYPRE_ParVector);
 HYPRE_Int HYPRE_ParCSRPCGSolve(HYPRE_Solver, HYPRE_ParCSRMatrix, HYPRE_ParVector, HYPRE_ParVector);
 HYPRE_Int HYPRE_ParCSRPCGGetNumIterations(HYPRE_Solver, HYPRE_Int*);
+HYPRE_Int HYPRE_ParCSRPCGGetFinalRelativeResidualNorm(HYPRE_Solver, HYPRE_Real*);
 }  // extern "C"
 #endif
 
 namespace sfs::fdm {
 
-bool has_hypre_backend() {
+bool has_hypre_backend() noexcept {
 #if defined(SFS_HAS_HYPRE) && SFS_HAS_HYPRE
   return true;
 #else
@@ -108,33 +111,46 @@ bool has_hypre_backend() {
 #endif
 }
 
-std::size_t solve_spd_system_3d(const FlatCSRSystem& sys,
-                                const FDMConfig& config,
-                                std::vector<double>& out_u) {
+LinearSolveReport3D solve_spd_system_3d(const FlatCSRSystem& sys,
+                                        const FDM3DConfig& config,
+                                        std::vector<double>& out_u) {
+  LinearSolveReport3D report;
   const int n = sys.num_rows;
   out_u.assign(static_cast<std::size_t>(n), 0.0);
   if (n <= 0) {
-    return 0;
+    return report;
   }
 
-  LinearSolver3D chosen = config.solver_3d;
+  LinearSolver3D chosen = config.linear_solver;
   if (chosen == LinearSolver3D::AUTO) {
     chosen = has_hypre_backend() ? LinearSolver3D::HYPRE_AMG_PCG : LinearSolver3D::EIGEN_ICCG;
   }
 
 #if defined(SFS_HAS_HYPRE) && SFS_HAS_HYPRE
   if (chosen == LinearSolver3D::HYPRE_AMG_PCG) {
+    static std::mutex hypre_mtx;
+    static bool mpi_supports_mt = false;
     static std::once_flag init_once;
     std::call_once(init_once, []() {
       int mpi_inited = 0;
       MPI_Initialized(&mpi_inited);
+      int provided = MPI_THREAD_SINGLE;
       if (!mpi_inited) {
-        MPI_Init(nullptr, nullptr);
+        MPI_Init_thread(nullptr, nullptr, MPI_THREAD_MULTIPLE, &provided);
+      } else {
+        MPI_Query_thread(&provided);
       }
+      mpi_supports_mt = (provided >= MPI_THREAD_MULTIPLE);
       if (!HYPRE_Initialized()) {
         HYPRE_Initialize();
       }
     });
+
+    // 若宿主 MPI 环境未开启 MPI_THREAD_MULTIPLE，使用互斥锁保护外层多线程并发调用安全
+    std::unique_lock<std::mutex> guard(hypre_mtx, std::defer_lock);
+    if (!mpi_supports_mt) {
+      guard.lock();
+    }
 
     MPI_Comm comm = MPI_COMM_SELF;
     const HYPRE_BigInt ilower = 0;
@@ -197,7 +213,9 @@ std::size_t solve_spd_system_3d(const FlatCSRSystem& sys,
     HYPRE_ParCSRPCGSolve(pcg, par_A, par_b, par_x);
 
     HYPRE_Int num_iters = 0;
+    HYPRE_Real final_rel_res = 0.0;
     HYPRE_ParCSRPCGGetNumIterations(pcg, &num_iters);
+    HYPRE_ParCSRPCGGetFinalRelativeResidualNorm(pcg, &final_rel_res);
     HYPRE_IJVectorGetValues(ij_x, n, sys.row_indices.data(), out_u.data());
 
     HYPRE_ParCSRPCGDestroy(pcg);
@@ -205,11 +223,20 @@ std::size_t solve_spd_system_3d(const FlatCSRSystem& sys,
     HYPRE_IJVectorDestroy(ij_x);
     HYPRE_IJVectorDestroy(ij_b);
     HYPRE_IJMatrixDestroy(ij_A);
-    return static_cast<std::size_t>(num_iters);
+
+    report.iterations = static_cast<std::size_t>(num_iters);
+    report.relative_residual = final_rel_res;
+    if (final_rel_res > config.rtol && num_iters >= config.max_iters) {
+      report.converged = false;
+      report.warning_flags |= SolveWarning::kMaxItersReached;
+    }
+    return report;
   }
 #else
   if (chosen == LinearSolver3D::HYPRE_AMG_PCG) {
-    throw std::runtime_error("sfs::fdm: HYPRE backend requested, but SFS_HAS_HYPRE=0");
+    throw_status_error(Status::error(
+        ErrorCode::BackendUnavailable,
+        "sfs::fdm: HYPRE backend requested, but SFS_HAS_HYPRE=0"));
   }
 #endif
 
@@ -228,15 +255,23 @@ std::size_t solve_spd_system_3d(const FlatCSRSystem& sys,
   A.setFromTriplets(triplets.begin(), triplets.end());
   Eigen::Map<const Eigen::VectorXd> rhs(sys.rhs.data(), n);
   Eigen::VectorXd u = Eigen::VectorXd::Zero(n);
-  std::size_t iters = 1;
 
   if (chosen == LinearSolver3D::EIGEN_LDLT) {
     Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> ldlt;
     ldlt.compute(A);
     if (ldlt.info() != Eigen::Success) {
-      throw std::runtime_error("sfs::fdm::solve_spd_system_3d(): SimplicialLDLT failed");
+      throw_status_error(Status::error(
+          ErrorCode::NumericalBreakdown,
+          "sfs::fdm::solve_spd_system_3d(): SimplicialLDLT factorization failed"));
     }
     u = ldlt.solve(rhs);
+    if (ldlt.info() != Eigen::Success || !u.allFinite()) {
+      throw_status_error(Status::error(
+          ErrorCode::NumericalBreakdown,
+          "sfs::fdm::solve_spd_system_3d(): SimplicialLDLT solve failed"));
+    }
+    report.iterations = 1;
+    report.relative_residual = 0.0;
   } else {
     Eigen::ConjugateGradient<Eigen::SparseMatrix<double>,
                              Eigen::Lower | Eigen::Upper,
@@ -245,11 +280,17 @@ std::size_t solve_spd_system_3d(const FlatCSRSystem& sys,
     iccg.setTolerance(config.rtol);
     iccg.setMaxIterations(config.max_iters);
     iccg.compute(A);
+    bool solved_by_iccg = false;
     if (iccg.info() == Eigen::Success) {
       u = iccg.solve(rhs);
-      iters = static_cast<std::size_t>(iccg.iterations());
+      if (iccg.info() == Eigen::Success && u.allFinite()) {
+        report.iterations = static_cast<std::size_t>(iccg.iterations());
+        report.relative_residual = iccg.error();
+        solved_by_iccg = true;
+      }
     }
-    if (iccg.info() != Eigen::Success) {
+    if (!solved_by_iccg) {
+      report.warning_flags |= SolveWarning::kFallbackPreconditioner;
       Eigen::ConjugateGradient<Eigen::SparseMatrix<double>,
                                Eigen::Lower | Eigen::Upper,
                                Eigen::DiagonalPreconditioner<double>>
@@ -258,17 +299,24 @@ std::size_t solve_spd_system_3d(const FlatCSRSystem& sys,
       diag_cg.setMaxIterations(config.max_iters * 8);
       diag_cg.compute(A);
       u = diag_cg.solve(rhs);
-      if (diag_cg.info() != Eigen::Success) {
-        throw std::runtime_error("sfs::fdm::solve_spd_system_3d(): ConjugateGradient failed");
+      if (!u.allFinite()) {
+        throw_status_error(Status::error(
+            ErrorCode::NumericalBreakdown,
+            "sfs::fdm::solve_spd_system_3d(): ConjugateGradient diverged to NaN/Inf"));
       }
-      iters = static_cast<std::size_t>(diag_cg.iterations());
+      report.iterations = static_cast<std::size_t>(diag_cg.iterations());
+      report.relative_residual = diag_cg.error();
+      if (diag_cg.info() != Eigen::Success) {
+        report.converged = false;
+        report.warning_flags |= SolveWarning::kMaxItersReached;
+      }
     }
   }
 
   for (int i = 0; i < n; ++i) {
     out_u[static_cast<std::size_t>(i)] = u[i];
   }
-  return iters;
+  return report;
 }
 
 }  // namespace sfs::fdm

@@ -15,11 +15,8 @@ const UnitCubeGreenTable& acquire_homo_green_table(
 
 struct CompiledScene3D::Impl {
   Scene3D scene;
-  int unit_cube_panels = 32;
-  int diel_z_slots = 16;
+  FRWCompileConfig compile_cfg{};
   bool ground_bottom = true;
-  bool enable_layered_diel = true;
-  double kill_radius_factor = 15.0;
   bool has_layered_tables = false;
 
   std::optional<UnitCubeGreenTable> custom_homo_table;

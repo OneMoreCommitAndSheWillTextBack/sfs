@@ -5,37 +5,54 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
-#include <stdexcept>
 
 #include "TensorGrid.hpp"
 
 namespace sfs::fdm {
 
-FDM2DSolver::FDM2DSolver(const FDMConfig& config) : _config(config) {}
+FDM2DSolver::FDM2DSolver(const FDM2DConfig& config) : _config(config) {
+  _config.validate();
+}
 
-double FDM2DSolver::compute_padding_xy(double z_span) const {
-  if (_config.padding_xy <= 0.0) {
+FDM2DSolver::FDM2DSolver(const ParamTable& table) {
+  _config.set_config(table);
+}
+
+void FDM2DSolver::set_config(const FDM2DConfig& config) {
+  config.validate();
+  _config = config;
+}
+
+double FDM2DSolver::compute_open_padding_xy(double z_span) const noexcept {
+  if (_config.grid.open_padding_xy <= 0.0) {
     return 0.0;
   }
-  return std::max(_config.padding_xy, 3.0 * z_span);
+  return std::max(_config.grid.open_padding_xy, 3.0 * z_span);
 }
 
 SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
   using Clock = std::chrono::steady_clock;
   const auto t_start = Clock::now();
 
-  scene.validate();
+  ensure_ok(check_support(scene));
+  _config.validate();
+
   const int n_cond = static_cast<int>(scene.conductors.size());
   if (master_id < 0 || master_id >= n_cond) {
-    throw std::out_of_range("sfs::fdm::FDM2DSolver::solve(): master_id out of range");
+    throw_status_error(Status::error(
+        ErrorCode::IndexOutOfRange,
+        "sfs::fdm::FDM2DSolver::solve(): master_id out of range"));
   }
 
-  // ========== Step 1: 收集硬切分线并生成网格轴 X, Z ==========
+  const DomainBoundary2D& bnd = scene.boundary;
+
+  // ========== Step 1: 收集硬切分线并按四向物理外边界生成网格轴 X, Z ==========
   std::vector<double> x_anchors;
   std::vector<double> z_anchors;
 
   double min_xl = std::numeric_limits<double>::infinity();
   double max_xr = -std::numeric_limits<double>::infinity();
+  double min_cond_zl = std::numeric_limits<double>::infinity();
   double max_cond_zr = -std::numeric_limits<double>::infinity();
 
   for (const Conductor2D& cond : scene.conductors) {
@@ -47,6 +64,7 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
 
       min_xl = std::min(min_xl, b.xl);
       max_xr = std::max(max_xr, b.xr);
+      min_cond_zl = std::min(min_cond_zl, b.zl);
       max_cond_zr = std::max(max_cond_zr, b.zr);
     }
   }
@@ -58,6 +76,7 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
 
     min_xl = std::min(min_xl, g.xl);
     max_xr = std::max(max_xr, g.xr);
+    min_cond_zl = std::min(min_cond_zl, g.zl);
     max_cond_zr = std::max(max_cond_zr, g.zr);
   }
 
@@ -70,26 +89,61 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
     max_diel_z1 = std::max(max_diel_z1, layer.z1);
   }
 
-  if (_config.padding_z_top > 0.0 && max_diel_z1 < max_cond_zr + _config.padding_z_top) {
-    max_diel_z1 = max_cond_zr + _config.padding_z_top;
-    z_anchors.push_back(max_diel_z1);
+  if (bnd.explicit_domain.has_value()) {
+    const Box2D& dom = *bnd.explicit_domain;
+    x_anchors.push_back(dom.xl);
+    x_anchors.push_back(dom.xr);
+    z_anchors.push_back(dom.zl);
+    z_anchors.push_back(dom.zr);
+    min_xl = std::min(min_xl, dom.xl);
+    max_xr = std::max(max_xr, dom.xr);
+    min_diel_z0 = std::min(min_diel_z0, dom.zl);
+    max_diel_z1 = std::max(max_diel_z1, dom.zr);
+    min_cond_zl = std::min(min_cond_zl, dom.zl);
+    max_cond_zr = std::max(max_cond_zr, dom.zr);
   }
 
-  const double pad_x = compute_padding_xy(max_cond_zr - min_diel_z0);
-  if (pad_x > 0.0) {
+  const double z_base_ref = std::min(min_diel_z0, min_cond_zl);
+  const double pad_z = _config.grid.open_padding_z;
+
+  if (bnd.zr == BoundaryMode::Open && pad_z > 0.0 && max_diel_z1 < max_cond_zr + pad_z) {
+    z_anchors.push_back(max_cond_zr + pad_z);
+  }
+  if (bnd.zl == BoundaryMode::Open && pad_z > 0.0 && z_base_ref > min_cond_zl - pad_z) {
+    z_anchors.push_back(min_cond_zl - pad_z);
+  }
+
+  const double pad_x = compute_open_padding_xy(max_cond_zr - min_diel_z0);
+  if (bnd.xl == BoundaryMode::Open && pad_x > 0.0) {
     x_anchors.push_back(min_xl - pad_x);
+  }
+  if (bnd.xr == BoundaryMode::Open && pad_x > 0.0) {
     x_anchors.push_back(max_xr + pad_x);
   }
 
-  const std::vector<double> X = build_axis_1d(x_anchors, _config);
-  const std::vector<double> Z = build_axis_1d(z_anchors, _config);
+  // 若指定了封闭显式窗口边界，裁剪超出该封闭面的介质层锚点，使网格严格贴合窗口边壁
+  if (bnd.explicit_domain.has_value()) {
+    const Box2D& dom = *bnd.explicit_domain;
+    auto clip_vec = [](std::vector<double>& v, bool clip_lo, double lo, bool clip_hi, double hi) {
+      for (double& c : v) {
+        if (clip_lo && c < lo) c = lo;
+        if (clip_hi && c > hi) c = hi;
+      }
+    };
+    clip_vec(x_anchors, bnd.xl != BoundaryMode::Open, dom.xl, bnd.xr != BoundaryMode::Open, dom.xr);
+    clip_vec(z_anchors, bnd.zl != BoundaryMode::Open, dom.zl, bnd.zr != BoundaryMode::Open, dom.zr);
+  }
+
+  const std::vector<double> X = build_axis_1d(x_anchors, _config.grid);
+  const std::vector<double> Z = build_axis_1d(z_anchors, _config.grid);
   const int Nx = static_cast<int>(X.size());
   const int Nz = static_cast<int>(Z.size());
 
   // ========== Step 2: 预计算层介电常数 & 分类标记网格节点 ==========
   std::vector<double> layer_eps(std::max(0, Nz - 1), 0.0);
   for (int k = 0; k < Nz - 1; ++k) {
-    layer_eps[k] = lookup_eps_at_z(scene.dielectric_layers, 0.5 * (Z[k] + Z[k + 1]));
+    layer_eps[k] =
+        lookup_eps_at_z(scene.dielectric_layers, 0.5 * (Z[k] + Z[k + 1]), scene.background_er);
   }
 
   auto dx_at = [&](int i) -> double { return (i >= 0 && i < Nx - 1) ? (X[i + 1] - X[i]) : 0.0; };
@@ -103,7 +157,7 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
   std::vector<int> dof_id(total_nodes, -1);
   std::vector<double> fixed_volt(total_nodes, 0.0);
 
-  const double tol = _config.coord_eps;
+  const double tol = _config.grid.coord_eps;
   auto find_enclosing_conductor = [&](double x, double z) -> int {
     for (int cid = 0; cid < n_cond; ++cid) {
       for (const Box2D& b : scene.conductors[cid].blocks) {
@@ -124,6 +178,13 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
     return false;
   };
 
+  auto is_on_grounded_wall = [&](int i, int k) -> bool {
+    return (bnd.zl == BoundaryMode::Grounded && k == 0) ||
+           (bnd.zr == BoundaryMode::Grounded && k == Nz - 1) ||
+           (bnd.xl == BoundaryMode::Grounded && i == 0) ||
+           (bnd.xr == BoundaryMode::Grounded && i == Nx - 1);
+  };
+
   int num_unk = 0;
   for (int k = 0; k < Nz; ++k) {
     for (int i = 0; i < Nx; ++i) {
@@ -132,7 +193,7 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
       if (cid >= 0) {
         node_cond[p] = cid;
         fixed_volt[p] = (cid == master_id) ? 1.0 : 0.0;
-      } else if ((_config.ground_bottom && k == 0) || is_in_ground_shield(X[i], Z[k])) {
+      } else if (is_on_grounded_wall(i, k) || is_in_ground_shield(X[i], Z[k])) {
         node_cond[p] = -2;
         fixed_volt[p] = 0.0;
       } else {
@@ -199,11 +260,15 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
     Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> solver;
     solver.compute(A);
     if (solver.info() != Eigen::Success) {
-      throw std::runtime_error("sfs::fdm::FDM2DSolver::solve(): SimplicialLDLT decomposition failed");
+      throw_status_error(Status::error(
+          ErrorCode::NumericalBreakdown,
+          "sfs::fdm::FDM2DSolver::solve(): SimplicialLDLT decomposition failed"));
     }
     u = solver.solve(rhs);
-    if (solver.info() != Eigen::Success) {
-      throw std::runtime_error("sfs::fdm::FDM2DSolver::solve(): SimplicialLDLT solve failed");
+    if (solver.info() != Eigen::Success || !u.allFinite()) {
+      throw_status_error(Status::error(
+          ErrorCode::NumericalBreakdown,
+          "sfs::fdm::FDM2DSolver::solve(): SimplicialLDLT solve failed"));
     }
   }
   const auto t_solve_done = Clock::now();
@@ -249,6 +314,8 @@ SolveResult FDM2DSolver::solve(const Scene2D& scene, int master_id) const {
   result.stats.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
   result.stats.num_unknowns = static_cast<std::size_t>(num_unk);
   result.stats.iterations = 1;
+  result.stats.converged = true;
+  result.stats.achieved_error = 0.0;
   return result;
 }
 

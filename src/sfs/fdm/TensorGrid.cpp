@@ -90,8 +90,8 @@ void subdivide_interval(double a,
 }
 
 std::vector<double> build_axis_1d(const std::vector<double>& raw_anchors,
-                                  const FDMConfig& config) {
-  std::vector<double> anchors = deduplicate_anchors(raw_anchors, config.coord_eps);
+                                  const GridConfig& grid_cfg) {
+  std::vector<double> anchors = deduplicate_anchors(raw_anchors, grid_cfg.coord_eps);
   if (anchors.size() <= 1) {
     return anchors;
   }
@@ -100,23 +100,29 @@ std::vector<double> build_axis_1d(const std::vector<double>& raw_anchors,
   coords.push_back(anchors[0]);
 
   for (std::size_t i = 0; i + 1 < anchors.size(); ++i) {
-    if (config.use_uniform_grid) {
-      subdivide_interval_uniform(anchors[i], anchors[i + 1], config.h_min, coords);
+    if (grid_cfg.use_uniform_grid) {
+      subdivide_interval_uniform(anchors[i], anchors[i + 1], grid_cfg.h_min, coords);
     } else {
-      subdivide_interval(anchors[i], anchors[i + 1], config.h_min, config.stretch_ratio,
-                         config.h_max, coords);
+      subdivide_interval(anchors[i],
+                         anchors[i + 1],
+                         grid_cfg.h_min,
+                         grid_cfg.stretch_ratio,
+                         grid_cfg.h_max,
+                         coords);
     }
   }
   return coords;
 }
 
-double lookup_eps_at_z(const std::vector<DielectricLayer>& diel_layers, double z_mid) {
+double lookup_eps_at_z(const std::vector<DielectricLayer>& diel_layers,
+                       double z_mid,
+                       double background_er) {
   for (const DielectricLayer& layer : diel_layers) {
     if (z_mid >= layer.z0 && z_mid <= layer.z1) {
       return EPS0 * layer.er;
     }
   }
-  return EPS0 * 1.0;
+  return EPS0 * background_er;
 }
 
 }  // namespace sfs::fdm
