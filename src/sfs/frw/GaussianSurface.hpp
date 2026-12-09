@@ -24,7 +24,8 @@ class GaussianSurface3D {
   GaussianSurface3D(const Scene3D& scene,
                     int master_id,
                     bool ground_bottom = true,
-                    double default_inflate = 0.5);
+                    double default_inflate = 0.5,
+                    const SpatialIndex3D* spatial_idx = nullptr);
 
   // 总介电通量面积因子 F = ∯_{G_m} ε(r) dS (单位: fF * um)
   double total_flux_factor() const { return _total_flux_factor; }

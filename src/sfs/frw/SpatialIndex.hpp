@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <vector>
 
+#include "../internal/FlatBvh3D.hpp"
+#include "../internal/OctreeCand3D.hpp"
 #include "sfs/core/Scene.hpp"
 
 namespace sfs::frw {
@@ -25,7 +27,7 @@ enum class AxisDir : int {
 
 struct CubeQueryResult {
   double half_side = 0.0;      // 最大无导体立方体半边长 r = L / 2
-  int nearest_cond_id = -1;    // 紧贴立方体表面的最近信号导体编号 (>=0)，若贴在接地衬底或 ground_shields 上则为 -1
+  int nearest_cond_id = -1;    // 紧贴立方体表面的最近信号导体编号 (>=0)，接地衬底或 ground_shields 为 -1
   int nearest_tag = 0;         // 最近命中几何块的自定义子块标签 Box3D::tag（底面接地平面为 0）
   bool hit_ground = false;     // 最近障碍物是否为 0V 接地体（底面硅衬底或 ground_shields）
   bool escaped = false;        // 是否已跳出开放空间无穷远截断球/盒
@@ -63,11 +65,24 @@ struct TransitionCubeQuery {
 double signed_linf_dist(Point3D p, const Box3D& box);
 
 /**
- * 三维空间邻近查询索引（支持信号导体 + ground_shields，并在大规模版图下自动启用距离上限剪枝 O(1) 空间网格）
+ * 三维空间邻近查询引擎（组合 internal::FlatBvh3D + internal::OctreeCand3D + 一维二分介质缩格）
  */
 class SpatialIndex3D {
  public:
-  SpatialIndex3D(const Scene3D& scene, bool ground_bottom, double kill_radius_factor = 15.0);
+  SpatialIndex3D() = default;
+
+  SpatialIndex3D(const Scene3D& scene,
+                 bool ground_bottom,
+                 double kill_radius_factor = 15.0,
+                 int octree_max_depth = 7,
+                 int octree_leaf_max_cands = 12);
+
+  // 从已校验的场景与内部树组件直接恢复（免重复构建 BVH / 八叉树）
+  void restore_prebuilt(const Scene3D& scene,
+                        bool ground_bottom,
+                        double kill_radius_factor,
+                        internal::FlatBvh3D bvh,
+                        internal::OctreeCand3D octree);
 
   // 查询以点 p 为中心的最大无导体过渡立方体（exclude_cond >= 0 时可跳过指定信号导体）
   CubeQueryResult query_max_empty_cube(Point3D p, int exclude_cond = -1) const;
@@ -77,47 +92,49 @@ class SpatialIndex3D {
                                             int diel_z_slots = 16,
                                             int exclude_cond = -1) const;
 
-  bool has_dielectric_interfaces() const { return !_interfaces.empty(); }
-  const std::vector<DielectricInterface>& dielectric_interfaces() const { return _interfaces; }
-  const std::vector<DielectricPair>& dielectric_pairs() const { return _diel_pairs; }
+  // 局部轴对齐窗口几何查询（供 GaussianSurface3D 微秒级局部膨胀调用）
+  template <typename Visitor>
+  void query_aabb(const Box3D& region, Visitor&& visitor) const {
+    _bvh.query_aabb(region, [&](const internal::IndexedBox3D& it) {
+      visitor(it.box, it.cond_id, it.orig_idx);
+    });
+  }
 
-  double ground_z() const { return _ground_z; }
-  double kill_radius() const { return _kill_radius; }
-  std::size_t num_boxes() const { return _boxes.size(); }
-  bool uses_spatial_grid() const { return _use_grid; }
-  double avg_candidates_per_cell() const;
+  bool has_dielectric_interfaces() const noexcept { return !_interfaces.empty(); }
+  const std::vector<DielectricInterface>& dielectric_interfaces() const noexcept {
+    return _interfaces;
+  }
+  const std::vector<DielectricPair>& dielectric_pairs() const noexcept { return _diel_pairs; }
+
+  double ground_z() const noexcept { return _ground_z; }
+  double kill_radius() const noexcept { return _kill_radius; }
+  Point3D scene_center() const noexcept { return _scene_center; }
+
+  std::size_t num_boxes() const noexcept { return _bvh.num_items(); }
+  std::size_t num_bvh_nodes() const noexcept { return _bvh.num_nodes(); }
+  std::size_t num_octree_nodes() const noexcept { return _octree.num_nodes(); }
+  std::size_t num_octree_leaves() const noexcept { return _octree.num_leaves(); }
+  bool uses_spatial_grid() const noexcept { return !_octree.empty(); }
+  double avg_candidates_per_cell() const noexcept;
+
+  const internal::FlatBvh3D& bvh() const noexcept { return _bvh; }
+  const internal::OctreeCand3D& octree() const noexcept { return _octree; }
 
  private:
-  struct FlatBox {
-    Box3D box;
-    int cond_id = -1;  // >= 0: 信号导体; -2: ground_shields (0V 屏蔽地)
-  };
+  void init_bounds_and_dielectrics(const Scene3D& scene,
+                                   double kill_radius_factor,
+                                   Box3D& out_cond_bounds,
+                                   bool& out_has_boxes);
 
-  void build_pruned_grid(double min_x,
-                         double max_x,
-                         double min_y,
-                         double max_y,
-                         double min_z,
-                         double max_z);
-
-  std::vector<FlatBox> _boxes;
+  internal::FlatBvh3D _bvh;
+  internal::OctreeCand3D _octree;
   std::vector<DielectricInterface> _interfaces;
   std::vector<DielectricPair> _diel_pairs;
+
   bool _ground_bottom = true;
   double _ground_z = 0.0;
   Point3D _scene_center{};
   double _kill_radius = 100.0;
-
-  // 距离上限剪枝 O(1) 均匀三维空间网格 (当 _boxes.size() >= 48 时自动构建)
-  bool _use_grid = false;
-  int _nx = 0;
-  int _ny = 0;
-  int _nz = 0;
-  double _g_xl = 0.0, _g_xr = 0.0, _inv_dx = 0.0;
-  double _g_yl = 0.0, _g_yr = 0.0, _inv_dy = 0.0;
-  double _g_zl = 0.0, _g_zr = 0.0, _inv_dz = 0.0;
-  std::vector<int> _cell_offsets;  // 长度 = _nx * _ny * _nz + 1
-  std::vector<int> _cell_cands;    // CSR 平坦候选盒下标池
 };
 
 }  // namespace sfs::frw

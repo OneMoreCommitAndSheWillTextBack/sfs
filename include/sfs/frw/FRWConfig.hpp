@@ -30,6 +30,11 @@ struct FRWConfig {
   double default_inflate = 0.5;       // 某方向外侧无邻居导体时的默认高斯面外扩距离 (um)
   double kill_radius_factor = 15.0;   // 开放空间无穷远 0V 逃逸截断半径倍数 (乘以场景特征尺寸)
   int max_hops_per_walk = 500;        // 单条路径最大跳跃步数护栏
+
+  // --- 大规模空间加速与局部电屏蔽 Halo 截断参数 ---
+  double halo_margin = 0.0;           // > 0 时启用以主导体包围盒外扩 halo_margin (um) 为边界的局部电屏蔽逃逸框
+  int octree_max_depth = 8;           // 自适应四叉/八叉树最大细分深度 (扁平区 XY 四叉 + 立体区八叉)
+  int octree_leaf_max_cands = 12;     // 八叉树叶节点停止分裂的目标候选盒阈值
 };
 
 }  // namespace sfs::frw

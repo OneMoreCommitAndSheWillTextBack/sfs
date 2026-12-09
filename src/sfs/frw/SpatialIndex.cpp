@@ -4,26 +4,28 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace sfs::frw {
 
 double signed_linf_dist(Point3D p, const Box3D& box) {
-  const double dx = std::max(box.xl - p.x, p.x - box.xr);
-  const double dy = std::max(box.yl - p.y, p.y - box.yr);
-  const double dz = std::max(box.zl - p.z, p.z - box.zr);
-  return std::max({dx, dy, dz});
+  return internal::box_signed_linf_dist(p.x, p.y, p.z, box);
 }
 
-SpatialIndex3D::SpatialIndex3D(const Scene3D& scene,
-                               bool ground_bottom,
-                               double kill_radius_factor)
-    : _ground_bottom(ground_bottom) {
+void SpatialIndex3D::init_bounds_and_dielectrics(const Scene3D& scene,
+                                                 double kill_radius_factor,
+                                                 Box3D& out_cond_bounds,
+                                                 bool& out_has_boxes) {
+  _interfaces.clear();
+  _diel_pairs.clear();
+
   double min_x = std::numeric_limits<double>::infinity();
   double max_x = -std::numeric_limits<double>::infinity();
   double min_y = std::numeric_limits<double>::infinity();
   double max_y = -std::numeric_limits<double>::infinity();
   double min_z = std::numeric_limits<double>::infinity();
   double max_z = -std::numeric_limits<double>::infinity();
+  double cond_min_z = std::numeric_limits<double>::infinity();
   double cond_max_z = -std::numeric_limits<double>::infinity();
   double gnd_z = std::numeric_limits<double>::infinity();
 
@@ -33,37 +35,30 @@ SpatialIndex3D::SpatialIndex3D(const Scene3D& scene,
     max_z = std::max(max_z, layer.z1);
   }
 
-  _boxes.reserve(scene.total_conductor_blocks() + scene.ground_shields.size());
+  out_has_boxes = false;
+  auto accumulate_box = [&](const Box3D& b) {
+    out_has_boxes = true;
+    min_x = std::min(min_x, b.xl);
+    max_x = std::max(max_x, b.xr);
+    min_y = std::min(min_y, b.yl);
+    max_y = std::max(max_y, b.yr);
+    min_z = std::min(min_z, b.zl);
+    max_z = std::max(max_z, b.zr);
+    cond_min_z = std::min(cond_min_z, b.zl);
+    cond_max_z = std::max(cond_max_z, b.zr);
+    gnd_z = std::min(gnd_z, b.zl);
+  };
 
-  const int n_cond = static_cast<int>(scene.conductors.size());
-  for (int cid = 0; cid < n_cond; ++cid) {
-    for (const Box3D& b : scene.conductors[cid].blocks) {
-      _boxes.push_back({b, cid});
-      min_x = std::min(min_x, b.xl);
-      max_x = std::max(max_x, b.xr);
-      min_y = std::min(min_y, b.yl);
-      max_y = std::max(max_y, b.yr);
-      min_z = std::min(min_z, b.zl);
-      max_z = std::max(max_z, b.zr);
-      cond_max_z = std::max(cond_max_z, b.zr);
-      gnd_z = std::min(gnd_z, b.zl);
+  for (const Conductor3D& cond : scene.conductors) {
+    for (const Box3D& b : cond.blocks) {
+      accumulate_box(b);
     }
   }
-
-  // 压入 0V 接地屏蔽几何块（内部标记 cond_id = -2，区别于 exclude_cond 默认值 -1）
   for (const Box3D& g : scene.ground_shields) {
-    _boxes.push_back({g, -2});
-    min_x = std::min(min_x, g.xl);
-    max_x = std::max(max_x, g.xr);
-    min_y = std::min(min_y, g.yl);
-    max_y = std::max(max_y, g.yr);
-    min_z = std::min(min_z, g.zl);
-    max_z = std::max(max_z, g.zr);
-    cond_max_z = std::max(cond_max_z, g.zr);
-    gnd_z = std::min(gnd_z, g.zl);
+    accumulate_box(g);
   }
 
-  if (!_boxes.empty()) {
+  if (out_has_boxes) {
     _ground_z = std::isfinite(gnd_z) ? gnd_z : min_z;
     _scene_center = {
         0.5 * (min_x + max_x),
@@ -72,10 +67,12 @@ SpatialIndex3D::SpatialIndex3D(const Scene3D& scene,
     };
     const double max_span = std::max({max_x - min_x, max_y - min_y, max_z - min_z, 1.0});
     _kill_radius = kill_radius_factor * max_span;
-
-    if (_boxes.size() >= 48) {
-      build_pruned_grid(min_x, max_x, min_y, max_y, _ground_z, cond_max_z);
-    }
+    out_cond_bounds = Box3D(min_x, min_y, cond_min_z, max_x, max_y, cond_max_z);
+  } else {
+    _ground_z = std::isfinite(gnd_z) ? gnd_z : 0.0;
+    _scene_center = {};
+    _kill_radius = 100.0;
+    out_cond_bounds = {};
   }
 
   // 提取按高度升序排列的相邻异质介质跳变分界面及去重介质对
@@ -108,106 +105,83 @@ SpatialIndex3D::SpatialIndex3D(const Scene3D& scene,
   }
 }
 
-void SpatialIndex3D::build_pruned_grid(
-    double min_x, double max_x, double min_y, double max_y, double min_z, double max_z) {
-  const double raw_sx = std::max(0.5, max_x - min_x);
-  const double raw_sy = std::max(0.5, max_y - min_y);
-  const double raw_sz = std::max(0.5, max_z - min_z);
-  const double pad_xy = 0.10 * std::max(raw_sx, raw_sy);
-  const double pad_z = std::max(0.5, 0.20 * raw_sz);
+SpatialIndex3D::SpatialIndex3D(const Scene3D& scene,
+                               bool ground_bottom,
+                               double kill_radius_factor,
+                               int octree_max_depth,
+                               int octree_leaf_max_cands)
+    : _ground_bottom(ground_bottom) {
+  Box3D cond_bounds{};
+  bool has_boxes = false;
+  init_bounds_and_dielectrics(scene, kill_radius_factor, cond_bounds, has_boxes);
+  if (!has_boxes) {
+    return;
+  }
 
-  _g_xl = min_x - pad_xy;
-  _g_xr = max_x + pad_xy;
-  _g_yl = min_y - pad_xy;
-  _g_yr = max_y + pad_xy;
-  _g_zl = _ground_bottom ? _ground_z : (min_z - pad_z);
-  _g_zr = max_z + pad_z;
+  std::vector<internal::IndexedBox3D> raw_items;
+  raw_items.reserve(scene.total_conductor_blocks() + scene.ground_shields.size());
 
-  const double sx = std::max(1e-3, _g_xr - _g_xl);
-  const double sy = std::max(1e-3, _g_yr - _g_yl);
-  const double sz = std::max(1e-3, _g_zr - _g_zl);
-
-  const double target_cells =
-      static_cast<double>(std::clamp<std::size_t>(_boxes.size() * 2, 128, 16384));
-  const double unit_h = std::cbrt((sx * sy * sz) / target_cells);
-
-  _nx = std::clamp(static_cast<int>(std::round(sx / unit_h)), 2, 32);
-  _ny = std::clamp(static_cast<int>(std::round(sy / unit_h)), 2, 32);
-  _nz = std::clamp(static_cast<int>(std::round(sz / unit_h)), 2, 24);
-
-  const double dx = sx / static_cast<double>(_nx);
-  const double dy = sy / static_cast<double>(_ny);
-  const double dz = sz / static_cast<double>(_nz);
-  _inv_dx = 1.0 / dx;
-  _inv_dy = 1.0 / dy;
-  _inv_dz = 1.0 / dz;
-
-  const int n_cells = _nx * _ny * _nz;
-  std::vector<std::vector<int>> cell_lists(static_cast<std::size_t>(n_cells));
-  const int n_boxes = static_cast<int>(_boxes.size());
-
-  #pragma omp parallel for schedule(static)
-  for (int cid = 0; cid < n_cells; ++cid) {
-    const int ix = cid % _nx;
-    const int iy = (cid / _nx) % _ny;
-    const int iz = cid / (_nx * _ny);
-
-    const double cx0 = _g_xl + static_cast<double>(ix) * dx;
-    const double cx1 = cx0 + dx;
-    const double cy0 = _g_yl + static_cast<double>(iy) * dy;
-    const double cy1 = cy0 + dy;
-    const double cz0 = _g_zl + static_cast<double>(iz) * dz;
-    const double cz1 = cz0 + dz;
-
-    // 定理 11.2 精确上界: cell 内任意点到某障碍物的最大可能 L_inf 距离的全局最小值
-    double u_bound = _ground_bottom ? std::max(0.0, cz1 - _ground_z)
-                                    : std::numeric_limits<double>::infinity();
-    for (int bi = 0; bi < n_boxes; ++bi) {
-      const Box3D& b = _boxes[static_cast<std::size_t>(bi)].box;
-      const double ub_x = std::max(b.xl - cx0, cx1 - b.xr);
-      const double ub_y = std::max(b.yl - cy0, cy1 - b.yr);
-      const double ub_z = std::max(b.zl - cz0, cz1 - b.zr);
-      const double d_ub = std::max({ub_x, ub_y, ub_z});
-      if (d_ub < u_bound) {
-        u_bound = d_ub;
-      }
-    }
-
-    // 凡是到 cell 最小 L_inf 距离 > u_bound 的远端导体块，对 cell 内任意点数学上绝不可能是最近邻！
-    auto& list = cell_lists[static_cast<std::size_t>(cid)];
-    const double prune_thresh = u_bound + 1e-9;
-    for (int bi = 0; bi < n_boxes; ++bi) {
-      const Box3D& b = _boxes[static_cast<std::size_t>(bi)].box;
-      const double lb_x = std::max({b.xl - cx1, cx0 - b.xr, 0.0});
-      const double lb_y = std::max({b.yl - cy1, cy0 - b.yr, 0.0});
-      const double lb_z = std::max({b.zl - cz1, cz0 - b.zr, 0.0});
-      const double d_lb = std::max({lb_x, lb_y, lb_z});
-      if (d_lb <= prune_thresh) {
-        list.push_back(bi);
-      }
+  const int n_cond = static_cast<int>(scene.conductors.size());
+  for (int cid = 0; cid < n_cond; ++cid) {
+    const auto& blks = scene.conductors[static_cast<std::size_t>(cid)].blocks;
+    for (std::size_t bi = 0; bi < blks.size(); ++bi) {
+      raw_items.push_back({blks[bi], cid, static_cast<int>(bi)});
     }
   }
+  for (std::size_t gi = 0; gi < scene.ground_shields.size(); ++gi) {
+    raw_items.push_back({scene.ground_shields[gi], -2, static_cast<int>(gi)});
+  }
 
-  _cell_offsets.resize(static_cast<std::size_t>(n_cells + 1), 0);
-  for (int cid = 0; cid < n_cells; ++cid) {
-    _cell_offsets[static_cast<std::size_t>(cid + 1)] =
-        _cell_offsets[static_cast<std::size_t>(cid)] +
-        static_cast<int>(cell_lists[static_cast<std::size_t>(cid)].size());
+  _bvh.build(raw_items, /*leaf_max_items=*/6, /*enable_chopping=*/true);
+
+  // 当规模 >= 32 块时启用自适应八叉树叶子候选表；微小型场景 (< 32) 直接走平坦连续数组扫描更快
+  if (_bvh.num_items() >= 32) {
+    const double raw_sx = std::max(0.5, cond_bounds.xr - cond_bounds.xl);
+    const double raw_sy = std::max(0.5, cond_bounds.yr - cond_bounds.yl);
+    const double raw_sz = std::max(0.5, cond_bounds.zr - _ground_z);
+    const double pad_xy = std::max(0.5, 0.12 * std::max(raw_sx, raw_sy));
+    const double pad_z = std::max(0.5, 0.35 * raw_sz);
+
+    const Box3D oct_domain(
+        cond_bounds.xl - pad_xy,
+        cond_bounds.yl - pad_xy,
+        _ground_bottom ? _ground_z : (cond_bounds.zl - pad_z),
+        cond_bounds.xr + pad_xy,
+        cond_bounds.yr + pad_xy,
+        cond_bounds.zr + pad_z);
+
+    internal::OctreeBuildConfig oct_cfg;
+    oct_cfg.max_depth = octree_max_depth;
+    oct_cfg.leaf_max_cands = octree_leaf_max_cands;
+    oct_cfg.ground_bottom = _ground_bottom;
+    oct_cfg.ground_z = _ground_z;
+    _octree.build(_bvh, oct_domain, oct_cfg);
   }
-  _cell_cands.reserve(static_cast<std::size_t>(_cell_offsets.back()));
-  for (int cid = 0; cid < n_cells; ++cid) {
-    const auto& list = cell_lists[static_cast<std::size_t>(cid)];
-    _cell_cands.insert(_cell_cands.end(), list.begin(), list.end());
-  }
-  _use_grid = true;
 }
 
-double SpatialIndex3D::avg_candidates_per_cell() const {
-  if (!_use_grid || _cell_offsets.size() <= 1) {
-    return static_cast<double>(_boxes.size());
+void SpatialIndex3D::restore_prebuilt(const Scene3D& scene,
+                                      bool ground_bottom,
+                                      double kill_radius_factor,
+                                      internal::FlatBvh3D bvh,
+                                      internal::OctreeCand3D octree) {
+  _ground_bottom = ground_bottom;
+  Box3D cond_bounds{};
+  bool has_boxes = false;
+  init_bounds_and_dielectrics(scene, kill_radius_factor, cond_bounds, has_boxes);
+
+  if (has_boxes && bvh.empty()) {
+    throw std::invalid_argument(
+        "sfs::frw::SpatialIndex3D::restore_prebuilt(): empty BVH for non-empty scene");
   }
-  const double n_cells = static_cast<double>(_cell_offsets.size() - 1);
-  return static_cast<double>(_cell_cands.size()) / n_cells;
+  _bvh = std::move(bvh);
+  _octree = std::move(octree);
+}
+
+double SpatialIndex3D::avg_candidates_per_cell() const noexcept {
+  if (!_octree.empty()) {
+    return _octree.avg_candidates_per_leaf();
+  }
+  return static_cast<double>(_bvh.num_items());
 }
 
 CubeQueryResult SpatialIndex3D::query_max_empty_cube(Point3D p, int exclude_cond) const {
@@ -228,46 +202,61 @@ CubeQueryResult SpatialIndex3D::query_max_empty_cube(Point3D p, int exclude_cond
   int nearest_tag = 0;
   bool hit_gnd = false;
 
-  if (_use_grid && exclude_cond < 0 && p.x >= _g_xl && p.x < _g_xr && p.y >= _g_yl &&
-      p.y < _g_yr && p.z >= _g_zl && p.z < _g_zr) {
-    const int ix = std::clamp(static_cast<int>((p.x - _g_xl) * _inv_dx), 0, _nx - 1);
-    const int iy = std::clamp(static_cast<int>((p.y - _g_yl) * _inv_dy), 0, _ny - 1);
-    const int iz = std::clamp(static_cast<int>((p.z - _g_zl) * _inv_dz), 0, _nz - 1);
-    const int cell_id = (iz * _ny + iy) * _nx + ix;
-    const int beg = _cell_offsets[static_cast<std::size_t>(cell_id)];
-    const int end = _cell_offsets[static_cast<std::size_t>(cell_id + 1)];
+  const auto& items = _bvh.items();
 
-    for (int k = beg; k < end; ++k) {
-      const FlatBox& fb = _boxes[static_cast<std::size_t>(_cell_cands[static_cast<std::size_t>(k)])];
-      const double d = signed_linf_dist(p, fb.box);
+  if (exclude_cond < 0 && _octree.contains(p.x, p.y, p.z)) {
+    // 前台极速路径 (98%+ 常规跳跃)：无回溯直达自适应八叉树叶子，仅扫描寥寥数个候选盒
+    const std::span<const int> cands = _octree.lookup_candidates(p.x, p.y, p.z);
+    for (int idx : cands) {
+      const internal::IndexedBox3D& it = items[static_cast<std::size_t>(idx)];
+      const double d = internal::box_signed_linf_dist(p.x, p.y, p.z, it.box);
       if (d < min_d) {
         min_d = d;
-        if (fb.cond_id >= 0) {
-          nearest_cid = fb.cond_id;
-          nearest_tag = fb.box.tag;
+        if (it.cond_id >= 0) {
+          nearest_cid = it.cond_id;
+          nearest_tag = it.box.tag;
           hit_gnd = false;
         } else {
           nearest_cid = -1;
-          nearest_tag = fb.box.tag;
+          nearest_tag = it.box.tag;
+          hit_gnd = true;
+        }
+      }
+    }
+  } else if (items.size() < 32) {
+    // 微小场景平坦连续扫描
+    for (const internal::IndexedBox3D& it : items) {
+      if (it.cond_id == exclude_cond) continue;
+      const double d = internal::box_signed_linf_dist(p.x, p.y, p.z, it.box);
+      if (d < min_d) {
+        min_d = d;
+        if (it.cond_id >= 0) {
+          nearest_cid = it.cond_id;
+          nearest_tag = it.box.tag;
+          hit_gnd = false;
+        } else {
+          nearest_cid = -1;
+          nearest_tag = it.box.tag;
           hit_gnd = true;
         }
       }
     }
   } else {
-    for (const FlatBox& fb : _boxes) {
-      if (fb.cond_id == exclude_cond) continue;
-      const double d = signed_linf_dist(p, fb.box);
-      if (d < min_d) {
-        min_d = d;
-        if (fb.cond_id >= 0) {
-          nearest_cid = fb.cond_id;
-          nearest_tag = fb.box.tag;
-          hit_gnd = false;
-        } else {
-          nearest_cid = -1;
-          nearest_tag = fb.box.tag;
-          hit_gnd = true;
-        }
+    // 后台兜底路径 (高空越出八叉树根盒 或 exclude_cond >= 0)：走静态 BVH 分支限界 O(log N) 查询
+    const double init_ub =
+        _ground_bottom ? ((p.z - _ground_z) + 1e-9) : std::numeric_limits<double>::infinity();
+    const internal::NearestBoxHit3D hit =
+        _bvh.query_nearest_linf(p.x, p.y, p.z, exclude_cond, init_ub);
+    if (hit.item_idx >= 0) {
+      min_d = hit.dist;
+      if (hit.cond_id >= 0) {
+        nearest_cid = hit.cond_id;
+        nearest_tag = hit.tag;
+        hit_gnd = false;
+      } else {
+        nearest_cid = -1;
+        nearest_tag = hit.tag;
+        hit_gnd = true;
       }
     }
   }
@@ -301,17 +290,27 @@ TransitionCubeQuery SpatialIndex3D::query_transition_cube(Point3D p,
   const int nz = std::max(4, diel_z_slots);
   const double inv_nz = 1.0 / static_cast<double>(nz);
 
-  // 定位离 p.z 最近的第 1 道界面 idx1 (距离 d1) 与第 2 道界面距离 d2
-  int idx1 = 0;
-  double d1 = std::abs(p.z - _interfaces[0].z);
+  // 一维二分查找离 p.z 最近的第 1 道界面 idx1 (距离 d1) 与第 2 道界面距离 d2：O(log N_layers)
+  const auto it_hi = std::lower_bound(
+      _interfaces.begin(),
+      _interfaces.end(),
+      p.z,
+      [](const DielectricInterface& a, double z_val) { return a.z < z_val; });
+  const int hi = static_cast<int>(it_hi - _interfaces.begin());
+  const int n_if = static_cast<int>(_interfaces.size());
+  const int k_beg = std::max(0, hi - 2);
+  const int k_end = std::min(n_if, hi + 2);
+
+  int idx1 = k_beg;
+  double d1 = std::abs(p.z - _interfaces[static_cast<std::size_t>(k_beg)].z);
   double d2 = std::numeric_limits<double>::infinity();
 
-  for (std::size_t i = 1; i < _interfaces.size(); ++i) {
-    const double d = std::abs(p.z - _interfaces[i].z);
+  for (int k = k_beg + 1; k < k_end; ++k) {
+    const double d = std::abs(p.z - _interfaces[static_cast<std::size_t>(k)].z);
     if (d < d1) {
       d2 = d1;
       d1 = d;
-      idx1 = static_cast<int>(i);
+      idx1 = k;
     } else if (d < d2) {
       d2 = d;
     }

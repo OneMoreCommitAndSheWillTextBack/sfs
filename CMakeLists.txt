@@ -31,6 +31,8 @@ endif()
 add_library(sfs STATIC
   src/sfs/core/Scene.cpp
   src/sfs/core/SceneBuilder.cpp
+  src/sfs/internal/FlatBvh3D.cpp
+  src/sfs/internal/OctreeCand3D.cpp
   src/sfs/fdm/TensorGrid.cpp
   src/sfs/fdm/LinearSolver3D.cpp
   src/sfs/fdm/FDM2DSolver.cpp
@@ -39,6 +41,7 @@ add_library(sfs STATIC
   src/sfs/frw/GreenTable.cpp
   src/sfs/frw/LayeredGreenTable.cpp
   src/sfs/frw/GaussianSurface.cpp
+  src/sfs/frw/CompiledScene3D.cpp
   src/sfs/frw/FRW2DSolver.cpp
   src/sfs/frw/FRW3DSolver.cpp
 )

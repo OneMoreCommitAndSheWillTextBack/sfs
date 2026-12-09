@@ -70,23 +70,28 @@ void subtract_rect_2d(std::vector<Rect2D>& rects, double b_u0, double b_u1, doub
 GaussianSurface3D::GaussianSurface3D(const Scene3D& scene,
                                      int master_id,
                                      bool ground_bottom,
-                                     double default_inflate) {
+                                     double default_inflate,
+                                     const SpatialIndex3D* spatial_idx) {
   const int n_cond = static_cast<int>(scene.conductors.size());
   if (master_id < 0 || master_id >= n_cond) {
     throw std::out_of_range("sfs::frw::GaussianSurface3D: master_id out of range");
   }
 
   double z_min = std::numeric_limits<double>::infinity();
-  for (const DielectricLayer& layer : scene.dielectric_layers) {
-    z_min = std::min(z_min, layer.z0);
-  }
-  for (const Conductor3D& cond : scene.conductors) {
-    for (const Box3D& b : cond.blocks) {
-      z_min = std::min(z_min, b.zl);
+  if (spatial_idx != nullptr && spatial_idx->num_boxes() > 0) {
+    z_min = spatial_idx->ground_z();
+  } else {
+    for (const DielectricLayer& layer : scene.dielectric_layers) {
+      z_min = std::min(z_min, layer.z0);
     }
-  }
-  for (const Box3D& g : scene.ground_shields) {
-    z_min = std::min(z_min, g.zl);
+    for (const Conductor3D& cond : scene.conductors) {
+      for (const Box3D& b : cond.blocks) {
+        z_min = std::min(z_min, b.zl);
+      }
+    }
+    for (const Box3D& g : scene.ground_shields) {
+      z_min = std::min(z_min, g.zl);
+    }
   }
 
   // 1. 对主导体的每个子块做中距膨胀（Mid-Distance Inflation）
@@ -125,14 +130,36 @@ GaussianSurface3D::GaussianSurface3D(const Scene3D& scene,
       }
     };
 
-    for (int cid = 0; cid < n_cond; ++cid) {
-      if (cid == master_id) continue;
-      for (const Box3D& o : scene.conductors[cid].blocks) {
-        clamp_by_obstacle(o);
+    if (spatial_idx != nullptr && spatial_idx->num_boxes() > 0) {
+      // 仅检索主导体子块外扩 base_d 邻域内的局部障碍物：O(log N) 微秒级完成，与全芯片规模脱钩
+      const Box3D search_region(
+          b.xl - base_d,
+          b.yl - base_d,
+          b.zl - base_d,
+          b.xr + base_d,
+          b.yr + base_d,
+          b.zr + base_d);
+      spatial_idx->query_aabb(
+          search_region, [&](const Box3D& /*piece*/, int cid, int orig_block_idx) {
+            if (cid == master_id) return;
+            if (cid >= 0) {
+              clamp_by_obstacle(
+                  scene.conductors[static_cast<std::size_t>(cid)]
+                      .blocks[static_cast<std::size_t>(orig_block_idx)]);
+            } else {
+              clamp_by_obstacle(scene.ground_shields[static_cast<std::size_t>(orig_block_idx)]);
+            }
+          });
+    } else {
+      for (int cid = 0; cid < n_cond; ++cid) {
+        if (cid == master_id) continue;
+        for (const Box3D& o : scene.conductors[cid].blocks) {
+          clamp_by_obstacle(o);
+        }
       }
-    }
-    for (const Box3D& g : scene.ground_shields) {
-      clamp_by_obstacle(g);
+      for (const Box3D& g : scene.ground_shields) {
+        clamp_by_obstacle(g);
+      }
     }
 
     _inflated_boxes.emplace_back(
